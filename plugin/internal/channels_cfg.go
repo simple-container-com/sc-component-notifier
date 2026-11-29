@@ -160,3 +160,39 @@ func credentialForm(token string) string {
 		return "literal"
 	}
 }
+
+// SplitChannelSecrets moves every literal channel credential out of the
+// rendered NOTIFIER_CHANNELS JSON into a separate {channel: credential}
+// JSON object, bound to the service as the NOTIFIER_CHANNEL_SECRETS
+// secret env (Secrets Manager on aws-lambda, Secret Manager on cloudrun)
+// instead of plain env. SecretsManager ARNs stay inline: they are
+// references, not credentials. The secrets object is never empty ("{}")
+// because an empty secret value is rejected by both clouds.
+func SplitChannelSecrets(channelsJSON string) (redacted, secretsJSON string, err error) {
+	secrets := map[string]string{}
+	if strings.TrimSpace(channelsJSON) != "" {
+		var channels []map[string]any
+		if err := json.Unmarshal([]byte(channelsJSON), &channels); err != nil {
+			return "", "", errors.Wrap(err, "decode rendered channels")
+		}
+		for _, ch := range channels {
+			token, _ := ch["token"].(string)
+			if strings.TrimSpace(token) == "" || strings.HasPrefix(token, secretARNPrefix) {
+				continue
+			}
+			name, _ := ch["name"].(string)
+			secrets[name] = token
+			delete(ch, "token")
+		}
+		out, err := json.Marshal(channels)
+		if err != nil {
+			return "", "", errors.Wrap(err, "encode redacted channels")
+		}
+		redacted = string(out)
+	}
+	s, err := json.Marshal(secrets)
+	if err != nil {
+		return "", "", errors.Wrap(err, "encode channel secrets")
+	}
+	return redacted, string(s), nil
+}

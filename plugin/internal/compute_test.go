@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	. "github.com/onsi/gomega"
@@ -131,22 +132,37 @@ func TestMintRegisterJWT(t *testing.T) {
 	Expect(claims).To(HaveKey("exp"), "the registration token is spent within a second and must expire")
 }
 
-// The publisher's event token must carry NO expiry. A finite one is the
-// date the publisher silently stops being able to alert anyone — see
-// mintEventJWT's doc comment for the full reasoning. Asserted here
-// because the fault is invisible for as long as the TTL lasts, and a
-// well-meaning "add an exp like every other token" edit is the exact
-// shape of change that would reintroduce it.
-func TestMintEventJWTNeverExpires(t *testing.T) {
+// The publisher's event token is bounded and keeps its narrow scope.
+func TestMintEventJWTIsBoundedAndScoped(t *testing.T) {
 	RegisterTestingT(t)
 
-	tok, err := mintEventJWT(testSigningKey, "my-publisher-stack")
+	tok, err := mintEventJWT(testSigningKey, "my-publisher-stack", 48*time.Hour)
 	Expect(err).ToNot(HaveOccurred())
 
 	claims := claimsOf(t, tok)
 	Expect(claims["op"]).To(Equal("event"), "the publisher's token must not be able to register or drive the drain")
-	Expect(claims["tenant"]).To(Equal("my-publisher-stack"),
-		"the ingest handler takes the event source from this claim, so it must be the publisher's own stack")
-	Expect(claims).ToNot(HaveKey("exp"),
-		"an expiry here becomes the date this publisher's alerting goes quiet with nothing to re-mint it")
+	Expect(claims["tenant"]).To(Equal("my-publisher-stack"))
+	Expect(claims).To(HaveKey("exp"))
+	exp := time.Unix(int64(claims["exp"].(float64)), 0)
+	Expect(exp).To(BeTemporally("~", time.Now().Add(48*time.Hour), time.Minute))
+
+	_, err = mintEventJWT(testSigningKey, "x", 0)
+	Expect(err).To(HaveOccurred(), "an unbounded event token must not be mintable")
+}
+
+func TestEventTokenTTLFromConfig(t *testing.T) {
+	RegisterTestingT(t)
+
+	d, err := EventTokenTTLFromConfig(map[string]any{})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(d).To(Equal(DefaultEventTokenTTL))
+
+	d, err = EventTokenTTLFromConfig(map[string]any{"eventTokenTTL": "720h"})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(d).To(Equal(720 * time.Hour))
+
+	for _, bad := range []string{"0", "-1h", "forever"} {
+		_, err = EventTokenTTLFromConfig(map[string]any{"eventTokenTTL": bad})
+		Expect(err).To(HaveOccurred(), bad)
+	}
 }

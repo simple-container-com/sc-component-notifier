@@ -203,6 +203,40 @@ var componentDefaultsJSON = func() []byte {
 			// that an operator repeating the base name does not.
 			"GOEMBEDB_S3_BUCKET": "$$sc:${resource:${name}.storage-bucket}",
 		},
+		// Channel credentials, split out of NOTIFIER_CHANNELS at
+		// PreProvision so they bind as a secret env rather than plain env.
+		"secrets": map[string]any{
+			"NOTIFIER_CHANNEL_SECRETS": "$$sc:${resource:${name}.channel-secrets-json}",
+		},
+		// Read only by the cloudrun template (CONTRACT.md section 2);
+		// aws-lambda ignores it. AWS-only env is blanked, the bucket is
+		// the same storage-bucket tpl extension, reached natively.
+		"cloudrun": map[string]any{
+			"maxInstances": 1,
+			"concurrency":  80,
+			"cpuIdle":      true,
+			"storage":      map[string]any{"type": "gcs"},
+			"env": map[string]any{
+				"GOEMBEDB_S3_BUCKET":  "",
+				"STORAGE_REGION":      "",
+				"GOEMBEDB_GCS_BUCKET": "$$sc:${resource:${name}.storage-bucket}",
+			},
+			"bucketRoles": []any{
+				map[string]any{"bucket": "$$sc:${resource:${name}.storage-bucket}", "role": "roles/storage.objectAdmin"},
+			},
+			"roles": []any{},
+			"schedules": []any{
+				map[string]any{
+					"name":     "nt-tick",
+					"cron":     "* * * * *",
+					"timeZone": "Etc/UTC",
+					"path":     "/api/v1/scheduler/delivery/tick",
+					"method":   "POST",
+					"body":     "{}",
+					"appToken": "$$sc:${resource:${name}.scheduler-token}",
+				},
+			},
+		},
 	}
 	// The service image this plugin version ships with; see
 	// [defaultImage]. Omitted for an unstamped build.
@@ -394,6 +428,11 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// being refused here and accepted next door. Read by
 				// the template plugin, not by this one.
 				"legacyResourceNames",
+				// Cloud Run shape and schedules (CONTRACT.md section 2).
+				"cloudrun",
+				// Lifetime of the event token minted for each publisher
+				// at deploy time (Go duration, default 4320h).
+				"eventTokenTTL",
 			}},
 		},
 
@@ -467,6 +506,11 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		return nil, fmt.Errorf("notifier component %q has an invalid `channels` block: %w", resName, cErr)
 	}
 
+	redactedChannels, channelSecrets, sErr := notifier.SplitChannelSecrets(channelsJSON)
+	if sErr != nil {
+		return nil, fmt.Errorf("notifier component %q: %w", resName, sErr)
+	}
+
 	selfURL := notifier.SelfURLFromConfig(raw)
 
 	tpl := map[string]string{
@@ -492,9 +536,10 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		// a secret inside ComponentDefaults, because those defaults
 		// ship to every operator and must not assume one stack's secret
 		// names.
-		"scheduler-token": notifier.SchedulerTokenFromConfig(raw),
-		"channels-json":   channelsJSON,
-		"cooldown":        notifier.CooldownFromConfig(raw),
+		"scheduler-token":      notifier.SchedulerTokenFromConfig(raw),
+		"channels-json":        redactedChannels,
+		"channel-secrets-json": channelSecrets,
+		"cooldown":             notifier.CooldownFromConfig(raw),
 	}
 
 	return runtime.RunPreProvision(

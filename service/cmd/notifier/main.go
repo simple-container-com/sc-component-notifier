@@ -17,9 +17,13 @@
 //	                                 otherwise indistinguishable from a typo.
 //	NOTIFIER_CHANNELS                JSON array of managed channel configs
 //	NOTIFIER_SELF_URL                this service's own public URL, for logs
+//	NOTIFIER_EVENT_TOKEN_TTL         lifetime of refreshed event tokens (default 4320h)
+//	NOTIFIER_EVENT_TOKENS_ISSUED_AFTER RFC3339; event tokens issued earlier are refused
+//	NOTIFIER_CHANNEL_SECRETS         JSON {channel: credential}; fills channels whose
+//	                                 token in NOTIFIER_CHANNELS is empty (secret env)
 //	NOTIFIER_COOLDOWN                per-(source,subject,kind) quiet period
 //	                                 as a Go duration; "0" disables
-//	STORAGE_TYPE                     s3 | filesystem        (default s3)
+//	STORAGE_TYPE                     s3 | gcs | filesystem  (default s3)
 //	STORAGE_BUCKET                   bucket for s3
 //	STORAGE_REGION                   region for s3          (default eu-central-1)
 //	STORAGE_PREFIX                   optional key namespace
@@ -321,6 +325,12 @@ func main() {
 		}
 	}
 
+	eventTokens, err := eventTokenPolicyFromEnv([]byte(jwtSecret), os.Getenv)
+	if err != nil {
+		slog.Error("event token policy is invalid", "err", err)
+		os.Exit(2)
+	}
+
 	mux := chi.NewRouter()
 	mux.Use(middleware.RequestID)
 	mux.Use(middleware.RealIP)
@@ -387,7 +397,8 @@ func main() {
 		r.Use(api.JWTMiddleware([]byte(jwtSecret)))
 		r.Post("/api/v1/tenants/register", api.TenantsRegister(tenantStore))
 		r.Get("/api/v1/tenants", api.TenantsList(tenantStore))
-		r.Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
+		r.With(eventTokens.Admit).Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
+		r.With(eventTokens.Admit).Post("/api/v1/events/token", eventTokens.Refresh())
 		r.Post("/api/v1/scheduler/delivery/tick", api.DeliveryTick(drainer, replicationTick))
 	})
 
@@ -465,6 +476,14 @@ func loadManagedChannels(ctx context.Context) ([]registry.Managed, error) {
 		return nil, fmt.Errorf("parse NOTIFIER_CHANNELS as a JSON array: %w", err)
 	}
 
+	rawSecrets, err := resolveAWSSecretARN(ctx, "NOTIFIER_CHANNEL_SECRETS", os.Getenv("NOTIFIER_CHANNEL_SECRETS"))
+	if err != nil {
+		return nil, fmt.Errorf("resolve NOTIFIER_CHANNEL_SECRETS: %w", err)
+	}
+	if err := mergeChannelSecrets(decoded, rawSecrets); err != nil {
+		return nil, err
+	}
+
 	out := make([]registry.Managed, 0, len(decoded))
 	seen := make(map[string]bool, len(decoded))
 	for i, c := range decoded {
@@ -498,6 +517,60 @@ func loadManagedChannels(ctx context.Context) ([]registry.Managed, error) {
 		})
 	}
 	return out, nil
+}
+
+// mergeChannelSecrets fills channel credentials from the
+// NOTIFIER_CHANNEL_SECRETS secret env ({channel: credential}), which the
+// plugin splits out of NOTIFIER_CHANNELS so credentials never travel as
+// plain env. A credential for an undeclared channel, or one given both
+// inline and as a secret, fails the boot: either means the two values
+// were rendered from different configs.
+func mergeChannelSecrets(decoded []managedChannelJSON, secretsJSON string) error {
+	if strings.TrimSpace(secretsJSON) == "" {
+		return nil
+	}
+	var secrets map[string]string
+	if err := json.Unmarshal([]byte(secretsJSON), &secrets); err != nil {
+		return fmt.Errorf("NOTIFIER_CHANNEL_SECRETS must be a JSON object of channel name to credential: %w", err)
+	}
+	index := make(map[string]int, len(decoded))
+	for i, c := range decoded {
+		index[c.Name] = i
+	}
+	for name, cred := range secrets {
+		i, ok := index[name]
+		if !ok {
+			return fmt.Errorf("NOTIFIER_CHANNEL_SECRETS has a credential for channel %q, which NOTIFIER_CHANNELS does not declare", name)
+		}
+		if decoded[i].Token != "" {
+			return fmt.Errorf("channel %q has a credential both in NOTIFIER_CHANNELS and NOTIFIER_CHANNEL_SECRETS", name)
+		}
+		decoded[i].Token = cred
+	}
+	return nil
+}
+
+// eventTokenPolicyFromEnv reads NOTIFIER_EVENT_TOKEN_TTL (Go duration,
+// lifetime of tokens minted by the refresh route) and
+// NOTIFIER_EVENT_TOKENS_ISSUED_AFTER (RFC3339 cut-off; older event tokens
+// are refused).
+func eventTokenPolicyFromEnv(key []byte, getenv func(string) string) (api.EventTokenPolicy, error) {
+	p := api.EventTokenPolicy{SigningKey: key}
+	if raw := strings.TrimSpace(getenv("NOTIFIER_EVENT_TOKEN_TTL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return p, fmt.Errorf("NOTIFIER_EVENT_TOKEN_TTL %q must be a positive Go duration", raw)
+		}
+		p.TTL = d
+	}
+	if raw := strings.TrimSpace(getenv("NOTIFIER_EVENT_TOKENS_ISSUED_AFTER")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return p, fmt.Errorf("NOTIFIER_EVENT_TOKENS_ISSUED_AFTER %q must be RFC3339: %w", raw, err)
+		}
+		p.MinIssuedAt = t
+	}
+	return p, nil
 }
 
 // resolveCooldown reads NOTIFIER_COOLDOWN.
@@ -542,6 +615,17 @@ func buildObjectStore(ctx context.Context) (storage.Store, string, error) {
 		}
 		return st, fmt.Sprintf("s3://%s/%s", bucket, strings.Trim(os.Getenv("STORAGE_PREFIX"), "/")), nil
 
+	case "gcs":
+		bucket := os.Getenv("STORAGE_BUCKET")
+		if bucket == "" {
+			return nil, "", errors.New("STORAGE_BUCKET is required when STORAGE_TYPE=gcs")
+		}
+		st, err := storage.NewGCSStore(ctx, bucket)
+		if err != nil {
+			return nil, "", err
+		}
+		return st, fmt.Sprintf("gs://%s/%s", bucket, strings.Trim(os.Getenv("STORAGE_PREFIX"), "/")), nil
+
 	case "filesystem":
 		path := os.Getenv("STORAGE_PATH")
 		if path == "" {
@@ -554,7 +638,7 @@ func buildObjectStore(ctx context.Context) (storage.Store, string, error) {
 		return st, "file://" + path, nil
 
 	default:
-		return nil, "", fmt.Errorf("unsupported STORAGE_TYPE %q — this build ships %q and %q", t, "s3", "filesystem")
+		return nil, "", fmt.Errorf("unsupported STORAGE_TYPE %q: this build ships s3, gcs and filesystem", t)
 	}
 }
 

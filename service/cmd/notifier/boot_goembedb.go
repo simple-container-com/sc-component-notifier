@@ -81,84 +81,21 @@ func bootGoEmbedOnce(logger *slog.Logger) (*goEmbed, error) {
 		ReplSetName: replSet,
 	}
 
-	// Replication substrate. OPTIONAL on long-lived hosts (ECS / VM /
-	// local smoke) — a single-node embed is a valid "just put it in
-	// sqlite" deploy because the one writer keeps state across requests.
-	//
-	// HARD-REQUIRED on Lambda. Lambda's `/tmp` is per-container and dies
-	// with every container recycle, so "no bucket" means every warm
-	// container runs its own ephemeral store. That silently defeats
-	// three things notifier depends on:
-	//
-	//   1. `AcquireTickLease` single-flight — every warm container wins
-	//      its own lease; the delivery drain stops being exclusive and
-	//      **double-delivers to real recipients**. The adapter-level
-	//      race test in `storage.goembedb_test.go` catches a non-atomic
-	//      implementation of PutIfAbsent, but it cannot see storage
-	//      amnesia between containers — the exclusivity breaks BELOW
-	//      the test.
-	//   2. Idempotency keys (`events/*`) — per-container store means
-	//      replay dedupe silently stops deduping.
-	//   3. Cooldown records (`cooldown/*`) — reset on every cold start.
-	//
-	// So on Lambda, refuse to boot rather than warn. Operator either
-	// sets GOEMBEDB_S3_BUCKET (step 2 of the cutover) or leaves
-	// USE_GOEMBEDB=0; there is no silent middle ground.
-	if bucket := os.Getenv("GOEMBEDB_S3_BUCKET"); bucket != "" {
-		region := envOrDefault("GOEMBEDB_S3_REGION", os.Getenv("AWS_REGION"))
-		rep := &ferretdb.ReplicationStorageConfig{
-			Backend:  "s3",
-			S3Bucket: bucket,
-			S3Prefix: envOrDefault("GOEMBEDB_S3_PREFIX", "sc-component-notifier/"),
-			S3Region: region,
-		}
-		if max := envIntOrZero("GOEMBEDB_MAX_REPLICAS"); max > 0 {
-			rep.MaxReplicas = max
-		}
-		if ttl := envDurationOrZero("GOEMBEDB_HEARTBEAT_TTL"); ttl > 0 {
-			rep.HeartbeatTTL = ttl
-		}
-		// Lambda-correctness defaults. Explicit env overrides win so a
-		// long-lived deploy (ECS / VM) can turn them off, but the common
-		// case — notifier IS a Lambda — gets Bug 13 right without the
-		// operator remembering it.
-		if isLambda() {
-			// 3m, and the number is DERIVED: it must be >= 3x the
-			// cadence of whatever drives the renewal. Since 2026-11-25
-			// that is the `nt-tick` EventBridge rule — `rate(1 minute)`
-			// — not the engine's 30-second heartbeat interval, because
-			// Lambda freezes the ticker goroutine and the renewal now
-			// happens synchronously inside DeliveryTick.
-			//
-			// So this value is correct only while nt-tick stays at one
-			// minute. If that rate is ever relaxed, raise this with it:
-			// a TTL below the driving cadence leaves the slot "renewed
-			// and then expired" for most of every period, which is
-			// indistinguishable from the outside from a healthy one.
-			// Handler.TickNow measures the interval between its own
-			// calls and warns when TTL < 2x the observed cadence, so
-			// the drift is at least loud.
-			if rep.HeartbeatTTL == 0 {
-				rep.HeartbeatTTL = 3 * time.Minute
-			}
-			if rep.MaxReplicas == 0 {
-				rep.MaxReplicas = 10
-			}
-			rep.AckWaitLiveOnly = true
-		}
-		// Explicit override still wins (useful for a non-Lambda deploy
-		// that nonetheless wants live-only — e.g. a smoke).
-		if envBool("GOEMBEDB_ACK_WAIT_LIVE_ONLY") {
-			rep.AckWaitLiveOnly = true
-		}
+	// Replication is optional on long-lived hosts and required on Lambda
+	// and Cloud Run, whose filesystems die with the instance: an ephemeral
+	// store silently breaks the single-flight tick lease (double delivery),
+	// idempotency keys and cooldowns. See replicationFromEnv.
+	rep, err := replicationFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	if rep != nil {
 		cfg.ReplicationStorage = rep
 		logger.Info("goembedb replication configured",
-			"bucket", rep.S3Bucket, "prefix", rep.S3Prefix, "region", rep.S3Region,
-			"ackWaitLiveOnly", rep.AckWaitLiveOnly, "heartbeatTTL", rep.HeartbeatTTL)
-	} else if isLambda() {
-		return nil, fmt.Errorf("goembedb: GOEMBEDB_S3_BUCKET is required on Lambda — `/tmp` is per-container and ephemeral, which defeats the single-flight tick lease and idempotency expiry. Set GOEMBEDB_S3_BUCKET (step 2 of the cutover) or leave USE_GOEMBEDB=0")
+			"backend", rep.Backend, "bucket", rep.S3Bucket+rep.GCSBucket, "prefix", rep.S3Prefix+rep.GCSPrefix,
+			"region", rep.S3Region, "ackWaitLiveOnly", rep.AckWaitLiveOnly, "heartbeatTTL", rep.HeartbeatTTL)
 	} else {
-		logger.Warn("GOEMBEDB_S3_BUCKET unset — running single-node, no replication")
+		logger.Warn("GOEMBEDB_GCS_BUCKET and GOEMBEDB_S3_BUCKET unset: running single-node, no replication")
 	}
 
 	fdb, err := ferretdb.New(cfg)
@@ -204,45 +141,72 @@ func bootGoEmbedOnce(logger *slog.Logger) (*goEmbed, error) {
 	}, nil
 }
 
+const defaultGoEmbedPrefix = "sc-component-notifier/"
+
+// replicationFromEnv maps the GOEMBEDB_* env to go-embedb's replication
+// config. GOEMBEDB_GCS_BUCKET wins over GOEMBEDB_S3_BUCKET. On Lambda and
+// Cloud Run, where the filesystem is per-instance and CPU is frozen or
+// throttled between requests (renewal happens in nt-tick, every minute),
+// a bucket is mandatory and the TTL / ack-wait defaults follow the tick.
+func replicationFromEnv(getenv func(string) string) (*ferretdb.ReplicationStorageConfig, error) {
+	or := func(name, def string) string {
+		if v := getenv(name); v != "" {
+			return v
+		}
+		return def
+	}
+	lambda := getenv("AWS_LAMBDA_FUNCTION_NAME") != ""
+	cloudRun := getenv("K_SERVICE") != ""
+
+	var rep *ferretdb.ReplicationStorageConfig
+	switch {
+	case getenv("GOEMBEDB_GCS_BUCKET") != "":
+		rep = &ferretdb.ReplicationStorageConfig{
+			Backend:   "gcs",
+			GCSBucket: getenv("GOEMBEDB_GCS_BUCKET"),
+			GCSPrefix: or("GOEMBEDB_GCS_PREFIX", defaultGoEmbedPrefix),
+		}
+	case getenv("GOEMBEDB_S3_BUCKET") != "":
+		rep = &ferretdb.ReplicationStorageConfig{
+			Backend:  "s3",
+			S3Bucket: getenv("GOEMBEDB_S3_BUCKET"),
+			S3Prefix: or("GOEMBEDB_S3_PREFIX", defaultGoEmbedPrefix),
+			S3Region: or("GOEMBEDB_S3_REGION", getenv("AWS_REGION")),
+		}
+	case lambda:
+		return nil, fmt.Errorf("goembedb: GOEMBEDB_S3_BUCKET is required on Lambda: /tmp is per-container and ephemeral, which defeats the single-flight tick lease and idempotency expiry. Set GOEMBEDB_S3_BUCKET or leave USE_GOEMBEDB=0")
+	case cloudRun:
+		return nil, fmt.Errorf("goembedb: GOEMBEDB_GCS_BUCKET is required on Cloud Run (K_SERVICE=%q): the instance filesystem is in memory and is wiped on every scale-to-zero, which defeats the single-flight tick lease and idempotency expiry", getenv("K_SERVICE"))
+	default:
+		return nil, nil
+	}
+
+	if n, err := strconv.Atoi(getenv("GOEMBEDB_MAX_REPLICAS")); err == nil && n > 0 {
+		rep.MaxReplicas = n
+	}
+	if d, err := time.ParseDuration(getenv("GOEMBEDB_HEARTBEAT_TTL")); err == nil && d > 0 {
+		rep.HeartbeatTTL = d
+	}
+	if lambda || cloudRun {
+		// Must stay >= 3x the nt-tick cadence (1 minute).
+		if rep.HeartbeatTTL == 0 {
+			rep.HeartbeatTTL = 3 * time.Minute
+		}
+		if lambda && rep.MaxReplicas == 0 {
+			rep.MaxReplicas = 10
+		}
+		rep.AckWaitLiveOnly = true
+	}
+	switch getenv("GOEMBEDB_ACK_WAIT_LIVE_ONLY") {
+	case "1", "true", "TRUE", "yes", "on":
+		rep.AckWaitLiveOnly = true
+	}
+	return rep, nil
+}
+
 func envOrDefault(name, def string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
 	}
 	return def
-}
-
-func envIntOrZero(name string) int {
-	v := os.Getenv(name)
-	if v == "" {
-		return 0
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
-}
-
-func envDurationOrZero(name string) time.Duration {
-	v := os.Getenv(name)
-	if v == "" {
-		return 0
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		return 0
-	}
-	return d
-}
-
-func envBool(name string) bool {
-	switch os.Getenv(name) {
-	case "1", "true", "TRUE", "yes", "on":
-		return true
-	}
-	return false
-}
-
-func isLambda() bool {
-	return os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != ""
 }

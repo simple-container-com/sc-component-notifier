@@ -38,13 +38,14 @@ func resolveDefaults(t *testing.T) map[string]any {
 	})
 	collector := pApi.NewComputeContextCollector(context.Background(), logger.New(), "infra", "staging")
 	collector.AddResourceTplExtension("my-notifier", map[string]string{
-		"scheduler-token": "tok-from-preprovision",
-		"self-url":        "https://notify.example.com",
-		"storage-bucket":  "notifier-data--staging",
-		"storage-region":  "eu-central-1",
-		"storage-prefix":  "notifier",
-		"channels-json":   "[]",
-		"cooldown":        "15m",
+		"scheduler-token":      "tok-from-preprovision",
+		"self-url":             "https://notify.example.com",
+		"storage-bucket":       "notifier-data--staging",
+		"storage-region":       "eu-central-1",
+		"storage-prefix":       "notifier",
+		"channels-json":        "[]",
+		"channel-secrets-json": "{\"tg\":\"bot-token\"}",
+		"cooldown":             "15m",
 	})
 	if err := collector.ResolvePlaceholders(&interpolated); err != nil {
 		t.Fatalf("ResolvePlaceholders: %v", err)
@@ -195,5 +196,56 @@ func TestComponentDefaults_ScheduleShape(t *testing.T) {
 		if got := sched["expression"]; got != "rate(1 minute)" {
 			t.Fatalf("schedule expression = %#v, want rate(1 minute) — the queue's retry backoff assumes it", got)
 		}
+	}
+}
+
+// The cloudrun block must resolve through the same pipeline: a literal
+// placeholder in GOEMBEDB_GCS_BUCKET, a bucket grant or the tick's app
+// token would deploy cleanly and fail at runtime.
+func TestComponentDefaults_CloudRunBlockResolves(t *testing.T) {
+	resolved := resolveDefaults(t)
+	cr, ok := resolved["cloudrun"].(map[string]any)
+	if !ok {
+		t.Fatalf("defaults have no cloudrun block")
+	}
+	blob, _ := json.Marshal(cr)
+	if strings.Contains(string(blob), "${") || strings.Contains(string(blob), pApi.DefaultsSentinel) {
+		t.Fatalf("cloudrun block holds an unresolved placeholder: %s", blob)
+	}
+
+	env := cr["env"].(map[string]any)
+	if env["GOEMBEDB_GCS_BUCKET"] != "notifier-data--staging" || env["GOEMBEDB_S3_BUCKET"] != "" {
+		t.Fatalf("cloudrun env = %v", env)
+	}
+	if cr["maxInstances"] != float64(1) {
+		t.Fatalf("maxInstances = %v, want 1", cr["maxInstances"])
+	}
+	roles := cr["bucketRoles"].([]any)
+	if r := roles[0].(map[string]any); r["bucket"] != "notifier-data--staging" || r["role"] != "roles/storage.objectAdmin" {
+		t.Fatalf("bucketRoles = %v", roles)
+	}
+
+	scheds := cr["schedules"].([]any)
+	if len(scheds) != 1 {
+		t.Fatalf("schedules = %v", scheds)
+	}
+	s := scheds[0].(map[string]any)
+	lambdaPath := "/api/v1/scheduler/delivery/tick"
+	if s["path"] != lambdaPath || s["cron"] != "* * * * *" || s["appToken"] != "tok-from-preprovision" {
+		t.Fatalf("schedule = %v", s)
+	}
+	if strings.HasPrefix(s["appToken"].(string), "Bearer") {
+		t.Fatal("appToken must be the bare JWT; the template adds Bearer")
+	}
+}
+
+func TestComponentDefaults_ChannelSecretsAreSecretEnv(t *testing.T) {
+	resolved := resolveDefaults(t)
+	secrets, ok := resolved["secrets"].(map[string]any)
+	if !ok || secrets["NOTIFIER_CHANNEL_SECRETS"] != `{"tg":"bot-token"}` {
+		t.Fatalf("secrets = %#v", resolved["secrets"])
+	}
+	if env := resolved["env"].(map[string]any); env["NOTIFIER_CHANNEL_SECRETS"] != nil {
+		t.Fatal("channel secrets must not be plain env")
 	}
 }
