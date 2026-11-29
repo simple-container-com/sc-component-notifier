@@ -32,6 +32,23 @@ consumer:
 | `SC_NOTIFY_URL` | plain | the notifier's base URL |
 | `SC_NOTIFY_TOKEN` | **secret** | that consumer's own event token |
 
+The event token expires: `eventTokenTTL` on the component config sets its
+lifetime (default `4320h`, 180 days). Every consumer deploy mints a fresh one,
+so a service redeployed at least that often never sees an expired token. A
+long-lived publisher refreshes before expiry with
+`POST /api/v1/events/token` (send the current event token; the response
+carries a new one for the same tenant, lifetime `NOTIFIER_EVENT_TOKEN_TTL`).
+An expired token gets 401 on ingest and on refresh, so a publisher that missed
+the window needs a redeploy. To revoke every event token issued before a point
+in time without rotating `signingKey`, set `NOTIFIER_EVENT_TOKENS_ISSUED_AFTER`
+(RFC3339) on the service; scheduler and operator tokens are unaffected.
+
+On GCP Cloud Run (the `cloudrun` template) the service answers `/health` as
+well as `/healthz`: `*.run.app` reserves paths ending in `z` and answers them
+with Google's own 404. The defaults set `invoker: public-iam-disabled` because
+orgs with Domain Restricted Sharing reject an `allUsers` binding; the service
+authenticates every non-health route itself.
+
 The `SC_` prefix is reserved: SC core refuses an injected name outside it,
 so a provider plugin can never shadow an application's own `NOTIFY_URL`,
 `DATABASE_URL`, or anything else the consumer owns.

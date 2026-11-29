@@ -215,7 +215,9 @@ var componentDefaultsJSON = func() []byte {
 			"maxInstances": 1,
 			"concurrency":  80,
 			"cpuIdle":      true,
-			"storage":      map[string]any{"type": "gcs"},
+			// Org Domain Restricted Sharing rejects allUsers; the service has its own auth.
+			"invoker": "public-iam-disabled",
+			"storage": map[string]any{"type": "gcs"},
 			"env": map[string]any{
 				"GOEMBEDB_S3_BUCKET":  "",
 				"STORAGE_REGION":      "",
@@ -621,11 +623,17 @@ func (p *notifierPlugin) Provision(stdctx context.Context, req *scpluginv1.Provi
 		return nil, err
 	}
 	defer runtime.Settle(rctx, &resp, &err)
-	p.progress.Info("provision", fmt.Sprintf(
-		"notifier component %q provisioned via the dispatched template (nothing further to do)",
-		req.GetResourceName(),
-	))
-	return &scpluginv1.ProvisionResponse{}, nil
+	if u, ok := notifier.DeployedServiceURL(req.GetDependencyOutputsJson()); ok {
+		rctx.Pulumi.Export(notifier.ServiceURLExport(req.GetResourceName()), sdk.String(u))
+		p.progress.Info("provision", fmt.Sprintf("notifier component %q: service URL %s", req.GetResourceName(), u))
+	} else {
+		p.progress.Warn("provision", fmt.Sprintf("notifier component %q: no dispatched service URL; consumers need ingress.hostname", req.GetResourceName()))
+	}
+	outputs, herr := runtime.HarvestExports(stdctx, rctx.Pulumi)
+	if herr != nil {
+		return nil, fmt.Errorf("harvest provision exports: %w", herr)
+	}
+	return &scpluginv1.ProvisionResponse{Outputs: outputs}, nil
 }
 
 // ComputeProcess fires once per publisher that lists this component in

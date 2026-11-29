@@ -188,9 +188,13 @@ func replicationFromEnv(getenv func(string) string) (*ferretdb.ReplicationStorag
 		rep.HeartbeatTTL = d
 	}
 	if lambda || cloudRun {
-		// Must stay >= 3x the nt-tick cadence (1 minute).
+		// Must stay >= 3x the nt-tick cadence (1 minute). Cloud Scheduler
+		// delivered 1-minute ticks up to 95s apart live, which 3m does not cover.
 		if rep.HeartbeatTTL == 0 {
 			rep.HeartbeatTTL = 3 * time.Minute
+			if cloudRun {
+				rep.HeartbeatTTL = 5 * time.Minute
+			}
 		}
 		if lambda && rep.MaxReplicas == 0 {
 			rep.MaxReplicas = 10

@@ -110,6 +110,17 @@ func TestBinaryReportsItsBuildOnHealthzAndSession(t *testing.T) {
 			"lambda_runtime_test.go both match on that substring", got)
 	}
 
+	alias := getJSON(t, client, base+"/health")
+	if got, _ := alias["version"].(string); got != wantVersion {
+		t.Fatalf("GET /health reported version %q, want %q: Cloud Run answers /healthz itself on *.run.app, so /health is the only reachable probe there", got, wantVersion)
+	}
+	if resp, err := client.Get(base + "/healthy"); err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatalf("GET /healthy returned 200: the /health assertion above would pass for any path")
+		}
+	}
+
 	// Log in exactly the way the operator smoke does.
 	body, err := json.Marshal(map[string]string{"password": password})
 	if err != nil {

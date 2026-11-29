@@ -341,6 +341,8 @@ func main() {
 	// post-deploy smoke can reach with no credentials at all — see
 	// api.Healthz for the pin bump that was unverifiable without it.
 	mux.Get("/healthz", api.Healthz(version))
+	// Cloud Run reserves paths ending in z on *.run.app.
+	mux.Get("/health", api.Healthz(version))
 
 	// Prometheus text-exposition. Unauthenticated: exposes process-level
 	// counters + the notifier_store_backend{backend="s3"|"goembedb"}

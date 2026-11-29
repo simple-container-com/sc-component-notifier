@@ -22,8 +22,8 @@ func TestReplicationFromEnv(t *testing.T) {
 		if rep.Backend != "gcs" || rep.GCSBucket != "state" || rep.GCSPrefix != defaultGoEmbedPrefix {
 			t.Fatalf("got %+v", rep)
 		}
-		if rep.HeartbeatTTL != 3*time.Minute || !rep.AckWaitLiveOnly {
-			t.Fatalf("cloud run must get tick-driven tuning, got ttl=%v liveOnly=%v", rep.HeartbeatTTL, rep.AckWaitLiveOnly)
+		if rep.HeartbeatTTL != 5*time.Minute || !rep.AckWaitLiveOnly {
+			t.Fatalf("cloud run must get tick-driven tuning with room for Scheduler jitter, got ttl=%v liveOnly=%v", rep.HeartbeatTTL, rep.AckWaitLiveOnly)
 		}
 	})
 

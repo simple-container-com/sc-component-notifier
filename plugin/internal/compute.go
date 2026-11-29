@@ -121,7 +121,11 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 
 	serviceURL, err := p.readServiceURL(input, params)
 	if err != nil {
-		return nil, errors.Wrapf(err, "component %q unable to resolve service URL", resName)
+		parentURL, perr := parentServiceURL(ctx, stackName, resName, params.ParentStack)
+		if perr != nil {
+			return nil, errors.Wrapf(errors.Errorf("%v; %v", err, perr), "component %q unable to resolve service URL", resName)
+		}
+		serviceURL = parentURL
 	}
 	signingKey, err := p.readSigningKey(input)
 	if err != nil {
@@ -314,7 +318,10 @@ func truncate(s string, limit int) string {
 // In production, this is the consumer's deployed image version;
 // pre-slice-1a-wired, we use the resource name as the version marker.
 func deriveConsumerVersion(input api.ResourceInput) string {
-	return input.Descriptor.Name
+	if input.StackParams != nil {
+		return input.StackParams.Version
+	}
+	return ""
 }
 
 // readConsumerResources enumerates the consumer's sibling resources
