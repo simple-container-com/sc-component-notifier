@@ -28,7 +28,7 @@
 # `go 1.27.3` in its module directive, so go.mod loading fails on older
 # toolchains with `invalid go version`).
 ARG GOLANG_VERSION=1.27-alpine
-ARG NODE_VERSION=20-alpine
+ARG NODE_VERSION=22-alpine
 ARG RUNTIME_BASE=public.ecr.aws/amazonlinux/amazonlinux:2023
 
 # -----------------------------
