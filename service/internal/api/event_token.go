@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -66,6 +67,9 @@ func (p EventTokenPolicy) Admit(next http.Handler) http.Handler {
 
 // MintEventToken signs an op:"event" token for tenant valid for ttl.
 func MintEventToken(key []byte, tenant string, ttl time.Duration, now time.Time) (string, time.Time, error) {
+	if ttl <= 0 {
+		return "", time.Time{}, errors.New("event token ttl must be positive")
+	}
 	now = now.UTC()
 	exp := now.Add(ttl)
 	s, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{

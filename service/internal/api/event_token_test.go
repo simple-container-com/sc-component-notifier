@@ -74,8 +74,10 @@ func TestEventTokenRefreshRefusesOtherOps(t *testing.T) {
 
 func TestEventTokenExpiredIsRejected(t *testing.T) {
 	RegisterTestingT(t)
-	expired := mintClaims(t, jwt.MapClaims{"op": "event", "tenant": "pub-a",
-		"iat": time.Now().Add(-2 * time.Hour).Unix(), "exp": time.Now().Add(-time.Hour).Unix()})
+	expired := mintClaims(t, jwt.MapClaims{
+		"op": "event", "tenant": "pub-a",
+		"iat": time.Now().Add(-2 * time.Hour).Unix(), "exp": time.Now().Add(-time.Hour).Unix(),
+	})
 	p := EventTokenPolicy{SigningKey: []byte(testKey)}
 	Expect(post(eventTokenMux(p), "/api/v1/events", "Authorization", expired).Code).To(Equal(http.StatusUnauthorized))
 	Expect(post(eventTokenMux(p), "/api/v1/events/token", "Authorization", expired).Code).To(Equal(http.StatusUnauthorized))
@@ -128,4 +130,12 @@ func TestAppAuthHeader(t *testing.T) {
 	Expect(send("Bearer garbage", "Bearer "+valid)).To(Equal(http.StatusUnauthorized), "invalid X-SC must not fall back")
 	Expect(send(valid, "Bearer "+valid)).To(Equal(http.StatusUnauthorized), "X-SC without Bearer must not fall back")
 	Expect(send("", "Bearer "+oidc)).To(Equal(http.StatusUnauthorized), "an OIDC token is never an app JWT")
+}
+
+func TestMintEventTokenRefusesNonPositiveTTL(t *testing.T) {
+	for _, ttl := range []time.Duration{0, -time.Hour} {
+		if tok, _, err := MintEventToken([]byte("k"), "t", ttl, time.Now()); err == nil {
+			t.Fatalf("ttl %s minted an already-expired token %q", ttl, tok)
+		}
+	}
 }

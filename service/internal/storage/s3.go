@@ -28,8 +28,7 @@ import (
 //   - S3Store       — production, also drives MinIO / R2 / DO Spaces /
 //     Yandex Object Storage via EndpointURL.
 //   - FSStore       — local filesystem (VM mount / k8s PV / ECS + EFS).
-//   - GCSStore      — Google Cloud Storage (skeleton — full impl is
-//     slice 1e.4f).
+//   - GCSStore: Google Cloud Storage via ADC (gcs.go).
 //   - InMemoryStore — unit-test backend (see mem.go).
 //
 // Design: forge docs/design/2026-11-13/sc-component-backup-pluggable-storage.

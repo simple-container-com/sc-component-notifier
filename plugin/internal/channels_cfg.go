@@ -142,14 +142,9 @@ func rejectUnresolved(ch notifierApi.ChannelConfig) error {
 	return nil
 }
 
-// credentialForm classifies a channel credential for the deploy log.
-//
-// A "literal" credential is substituted by SC and travels inside
-// NOTIFIER_CHANNELS, which lands in the deployed function's
-// environment — readable by anyone who can describe the function. That
-// is acceptable for a webhook HMAC secret scoped to one endpoint and
-// poor for a bot token shared with another service, so the plugin says
-// which form each channel used rather than deciding for the operator.
+// credentialForm classifies a channel credential for the deploy log:
+// "arn" stays inline as a reference, "literal" is moved into the
+// NOTIFIER_CHANNEL_SECRETS secret env by SplitChannelSecrets.
 func credentialForm(token string) string {
 	switch {
 	case strings.TrimSpace(token) == "":

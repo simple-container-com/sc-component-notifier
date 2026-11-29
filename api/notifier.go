@@ -78,6 +78,17 @@ type NotifierConfig struct {
 	// provision.
 	MigrationToken string `json:"migrationToken,omitempty" yaml:"migrationToken,omitempty"`
 
+	// EventTokenTTL is the lifetime of publisher event tokens as a Go
+	// duration string (default "4320h"). Used for tokens minted at each
+	// publisher deploy and forwarded to the service as
+	// NOTIFIER_EVENT_TOKEN_TTL for refreshed ones. A non-string value is
+	// an error.
+	EventTokenTTL string `json:"eventTokenTTL,omitempty" yaml:"eventTokenTTL,omitempty"`
+
+	// CloudRun is read only by the cloudrun template (scaling, env,
+	// storage, schedules, roles); aws-lambda ignores it.
+	CloudRun map[string]any `json:"cloudrun,omitempty" yaml:"cloudrun,omitempty"`
+
 	// Storage names ANOTHER SC RESOURCE to keep the notifier's own state
 	// in — channels, the event dedupe window and the delivery queue.
 	//

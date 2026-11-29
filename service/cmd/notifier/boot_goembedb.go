@@ -91,9 +91,8 @@ func bootGoEmbedOnce(logger *slog.Logger) (*goEmbed, error) {
 	}
 	if rep != nil {
 		cfg.ReplicationStorage = rep
-		logger.Info("goembedb replication configured",
-			"backend", rep.Backend, "bucket", rep.S3Bucket+rep.GCSBucket, "prefix", rep.S3Prefix+rep.GCSPrefix,
-			"region", rep.S3Region, "ackWaitLiveOnly", rep.AckWaitLiveOnly, "heartbeatTTL", rep.HeartbeatTTL)
+		logger.Info("goembedb replication configured", append(replicationLogAttrs(rep),
+			"ackWaitLiveOnly", rep.AckWaitLiveOnly, "heartbeatTTL", rep.HeartbeatTTL)...)
 	} else {
 		logger.Warn("GOEMBEDB_GCS_BUCKET and GOEMBEDB_S3_BUCKET unset: running single-node, no replication")
 	}
@@ -213,4 +212,13 @@ func envOrDefault(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// replicationLogAttrs names the bucket, prefix and (S3 only) region of
+// the backend actually in use.
+func replicationLogAttrs(rep *ferretdb.ReplicationStorageConfig) []any {
+	if rep.Backend == "gcs" {
+		return []any{"backend", rep.Backend, "bucket", rep.GCSBucket, "prefix", rep.GCSPrefix}
+	}
+	return []any{"backend", rep.Backend, "bucket", rep.S3Bucket, "prefix", rep.S3Prefix, "region", rep.S3Region}
 }

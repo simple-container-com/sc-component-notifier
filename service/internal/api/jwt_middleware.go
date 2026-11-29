@@ -39,6 +39,8 @@ const (
 	OpEvent     = "event"
 	OpScheduler = "scheduler"
 	OpOperator  = "operator"
+	// OpDeregister retires the one tenant named in the tenant claim.
+	OpDeregister = "deregister"
 )
 
 // SessionCookieName is the operator session cookie.

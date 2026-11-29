@@ -166,3 +166,12 @@ func TestEventTokenTTLFromConfig(t *testing.T) {
 		Expect(err).To(HaveOccurred(), bad)
 	}
 }
+
+func TestEventTokenTTLFromConfig_NonStringIsAnError(t *testing.T) {
+	RegisterTestingT(t)
+
+	for _, bad := range []any{3600, 3600.0, true} {
+		_, err := EventTokenTTLFromConfig(map[string]any{"eventTokenTTL": bad})
+		Expect(err).To(HaveOccurred(), "%T must not silently fall back to the default", bad)
+	}
+}

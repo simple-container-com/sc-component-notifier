@@ -46,6 +46,7 @@ func resolveDefaults(t *testing.T) map[string]any {
 		"channels-json":        "[]",
 		"channel-secrets-json": "{\"tg\":\"bot-token\"}",
 		"cooldown":             "15m",
+		"event-token-ttl":      "720h0m0s",
 	})
 	if err := collector.ResolvePlaceholders(&interpolated); err != nil {
 		t.Fatalf("ResolvePlaceholders: %v", err)

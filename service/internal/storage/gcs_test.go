@@ -154,3 +154,18 @@ func TestMapGCSErr(t *testing.T) {
 		t.Fatal("403 must stay a hard error, never read as missing or contended")
 	}
 }
+
+type countingCloser struct{ n int }
+
+func (c *countingCloser) Close() error { c.n++; return nil }
+
+func TestGCSStoreCloseReleasesTheClient(t *testing.T) {
+	c := &countingCloser{}
+	s := &GCSStore{bucket: "b", obj: newFakeGCS(), client: c}
+	if err := s.Close(); err != nil || c.n != 1 {
+		t.Fatalf("close err=%v calls=%d", err, c.n)
+	}
+	if err := (&GCSStore{}).Close(); err != nil {
+		t.Fatalf("a store without a client closes cleanly, got %v", err)
+	}
+}

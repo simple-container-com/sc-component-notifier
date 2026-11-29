@@ -36,6 +36,7 @@ var (
 type GCSStore struct {
 	bucket string
 	obj    gcsObjects
+	client io.Closer
 }
 
 // NewGCSStore builds a GCSStore on the default Cloud Storage client.
@@ -47,7 +48,15 @@ func NewGCSStore(ctx context.Context, bucket string) (*GCSStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gcs: new client: %w", err)
 	}
-	return &GCSStore{bucket: bucket, obj: &gcsClientObjects{b: c.Bucket(bucket)}}, nil
+	return &GCSStore{bucket: bucket, obj: &gcsClientObjects{b: c.Bucket(bucket)}, client: c}, nil
+}
+
+// Close releases the Cloud Storage client.
+func (s *GCSStore) Close() error {
+	if s.client == nil {
+		return nil
+	}
+	return s.client.Close()
 }
 
 func (s *GCSStore) Put(ctx context.Context, path string, body io.Reader) (int64, error) {

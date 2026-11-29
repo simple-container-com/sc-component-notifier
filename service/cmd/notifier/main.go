@@ -24,8 +24,8 @@
 //	NOTIFIER_COOLDOWN                per-(source,subject,kind) quiet period
 //	                                 as a Go duration; "0" disables
 //	STORAGE_TYPE                     s3 | gcs | filesystem  (default s3)
-//	STORAGE_BUCKET                   bucket for s3
-//	STORAGE_REGION                   region for s3          (default eu-central-1)
+//	STORAGE_BUCKET                   bucket for s3 or gcs
+//	STORAGE_REGION                   region for s3 only     (default eu-central-1)
 //	STORAGE_PREFIX                   optional key namespace
 //	STORAGE_ENDPOINT_URL             S3-compatible gateway   (optional)
 //	STORAGE_USE_PATH_STYLE           non-empty => path-style (optional)
@@ -53,6 +53,11 @@
 //	                                 (default sc-component-notifier/).
 //	GOEMBEDB_S3_REGION               region for the replication bucket (default
 //	                                 $AWS_REGION).
+//	GOEMBEDB_GCS_BUCKET              GCS replication bucket; wins over
+//	                                 GOEMBEDB_S3_BUCKET. Required on Cloud Run
+//	                                 with USE_GOEMBEDB=1.
+//	GOEMBEDB_GCS_PREFIX              key namespace under the GCS bucket (same
+//	                                 default as GOEMBEDB_S3_PREFIX).
 //	GOEMBEDB_SQLITE_DIR              local sqlite dir (default /tmp/goembedb).
 //	GOEMBEDB_REPLSET_NAME            replica-set name (default notifier).
 //	GOEMBEDB_MAX_REPLICAS            cap on slot-table entries.
@@ -254,7 +259,7 @@ func main() {
 		slog.Error("no storage backend configured (USE_GOEMBEDB unset and buildObjectStore returned nil)")
 		os.Exit(2)
 	}
-	goembedbadmin.SetStoreBackend(backendLabel(useGoEmbedb))
+	goembedbadmin.SetStoreBackend(backendLabel(useGoEmbedb, envOr("STORAGE_TYPE", "s3")))
 	prefix := os.Getenv("STORAGE_PREFIX")
 
 	managed, err := loadManagedChannels(ctx)
@@ -297,7 +302,7 @@ func main() {
 	slog.Info("starting sc-component-notifier",
 		"version", version, "commit", commit, "revision", revision,
 		"port", envOr("PORT", "8080"), "storage", target,
-		"backend", backendLabel(useGoEmbedb),
+		"backend", backendLabel(useGoEmbedb, envOr("STORAGE_TYPE", "s3")),
 		"managed_channels", len(managed), "cooldown", cooldown.String(),
 		"self_url", os.Getenv("NOTIFIER_SELF_URL"),
 		// Not the value — just whether the dashboard can be logged into
@@ -399,6 +404,7 @@ func main() {
 		r.Use(api.JWTMiddleware([]byte(jwtSecret)))
 		r.Post("/api/v1/tenants/register", api.TenantsRegister(tenantStore))
 		r.Get("/api/v1/tenants", api.TenantsList(tenantStore))
+		r.Delete("/api/v1/tenants/{stack}", api.TenantsDeregister(tenantStore, nil))
 		r.With(eventTokens.Admit).Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
 		r.With(eventTokens.Admit).Post("/api/v1/events/token", eventTokens.Refresh())
 		r.Post("/api/v1/scheduler/delivery/tick", api.DeliveryTick(drainer, replicationTick))
@@ -651,14 +657,17 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-// backendLabel maps the USE_GOEMBEDB flag to the Prometheus label
-// value the gauge records. Centralised so the boot log and the gauge
-// agree.
-func backendLabel(useGoEmbedb bool) string {
+// backendLabel is the Prometheus label value the gauge records: goembedb,
+// or the STORAGE_TYPE serving the live store. Centralised so the boot log
+// and the gauge agree.
+func backendLabel(useGoEmbedb bool, storageType string) string {
 	if useGoEmbedb {
 		return "goembedb"
 	}
-	return "s3"
+	if storageType == "" {
+		return "s3"
+	}
+	return storageType
 }
 
 // serveMode names the branch go-aws-lambda-sdk's Start() will take, so

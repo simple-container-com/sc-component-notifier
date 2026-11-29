@@ -50,6 +50,8 @@ func TenantsRegister(store tenant.Store) http.HandlerFunc {
 			return
 		}
 
+		record.SoftDeleted = false
+		record.DeregisteredAt = nil
 		record.LastSeenAt = time.Now().UTC()
 		if record.CreatedAt.IsZero() {
 			record.CreatedAt = record.LastSeenAt

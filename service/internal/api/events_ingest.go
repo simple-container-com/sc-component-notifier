@@ -211,6 +211,7 @@ func ensureTenant(ctx context.Context, store tenant.Store, stackName string, at 
 		slog.Info("tenant auto-registered from its first event", "stackName", stackName)
 	case existing.SoftDeleted:
 		record.SoftDeleted = false
+		record.DeregisteredAt = nil
 		slog.Info("tenant revived: soft-deleted but publishing", "stackName", stackName)
 	}
 	record.LastSeenAt = at

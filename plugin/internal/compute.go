@@ -387,9 +387,18 @@ func mintEventJWT(signingKey, tenant string, ttl time.Duration) (string, error) 
 const DefaultEventTokenTTL = 180 * 24 * time.Hour
 
 // EventTokenTTLFromConfig reads the optional eventTokenTTL Go duration.
+// A present non-string value (a bare YAML number) is an error, not the
+// default: a number has no unit, so no reading of it is safe.
 func EventTokenTTLFromConfig(raw map[string]any) (time.Duration, error) {
-	v, ok := raw["eventTokenTTL"].(string)
-	if !ok || strings.TrimSpace(v) == "" {
+	rawVal, present := raw["eventTokenTTL"]
+	if !present || rawVal == nil {
+		return DefaultEventTokenTTL, nil
+	}
+	v, ok := rawVal.(string)
+	if !ok {
+		return 0, errors.Errorf("eventTokenTTL must be a Go duration string such as \"2160h\", got %T %v", rawVal, rawVal)
+	}
+	if strings.TrimSpace(v) == "" {
 		return DefaultEventTokenTTL, nil
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(v))
