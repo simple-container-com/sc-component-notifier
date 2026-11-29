@@ -29,6 +29,9 @@ type Record struct {
 	CreatedAt   time.Time  `json:"createdAt"`
 	LastSeenAt  time.Time  `json:"lastSeenAt"`
 	SoftDeleted bool       `json:"softDeleted,omitempty"`
+	// DeregisteredAt is when the publisher's own destroy, or an operator,
+	// retired the tenant. Cleared when it registers or publishes again.
+	DeregisteredAt *time.Time `json:"deregisteredAt,omitempty"`
 }
 
 // Resource describes one sibling resource the publisher has (DB, S3, …).

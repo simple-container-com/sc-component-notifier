@@ -121,7 +121,11 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 
 	serviceURL, err := p.readServiceURL(input, params)
 	if err != nil {
-		return nil, errors.Wrapf(err, "component %q unable to resolve service URL", resName)
+		parentURL, perr := parentServiceURL(ctx, stackName, resName, params.ParentStack)
+		if perr != nil {
+			return nil, errors.Wrapf(errors.Errorf("%v; %v", err, perr), "component %q unable to resolve service URL", resName)
+		}
+		serviceURL = parentURL
 	}
 	signingKey, err := p.readSigningKey(input)
 	if err != nil {
@@ -132,7 +136,11 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 	if err != nil {
 		return nil, errors.Wrap(err, "mint the registration JWT")
 	}
-	eventToken, err := mintEventJWT(signingKey, stackName)
+	eventTTL, err := EventTokenTTLFromConfig(configRaw(input))
+	if err != nil {
+		return nil, errors.Wrapf(err, "component %q", resName)
+	}
+	eventToken, err := mintEventJWT(signingKey, stackName, eventTTL)
 	if err != nil {
 		return nil, errors.Wrap(err, "mint the publisher's event JWT")
 	}
@@ -152,8 +160,8 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 	// token above lives for 60 seconds and is spent by this plugin
 	// within one of them. The token injected here is the one the
 	// PUBLISHER'S OWN CODE presents on every POST /api/v1/events for as
-	// long as that deploy is live — see mintEventJWT for why it carries
-	// no expiry.
+	// long as that deploy is live, bounded by eventTokenTTL; see
+	// mintEventJWT.
 	collector.AddEnvVariableIfNotExist(notifyURLVar, serviceURL, resType, resName, stackName)
 	collector.AddSecretEnvVariableIfNotExist(notifyTokenVar, eventToken, resType, resName, stackName)
 
@@ -310,7 +318,10 @@ func truncate(s string, limit int) string {
 // In production, this is the consumer's deployed image version;
 // pre-slice-1a-wired, we use the resource name as the version marker.
 func deriveConsumerVersion(input api.ResourceInput) string {
-	return input.Descriptor.Name
+	if input.StackParams != nil {
+		return input.StackParams.Version
+	}
+	return ""
 }
 
 // readConsumerResources enumerates the consumer's sibling resources
@@ -345,46 +356,56 @@ func mintRegisterJWT(signingKey, tenant string, lifetime time.Duration) (string,
 // mintEventJWT creates the token the PUBLISHER keeps, and presents on
 // every POST /api/v1/events.
 //
-// It carries NO `exp`, deliberately, and that is the one place this
-// component departs from "every token is short-lived".
-//
-// The token is minted at the publisher's DEPLOY time and injected into
-// its environment. Nothing re-mints it afterwards — there is no refresh
-// endpoint and no sidecar — so any finite expiry becomes the date on
-// which that publisher silently stops being able to alert anyone. A
-// service that was deployed once and has run happily since is the
-// NORMAL case in this fleet, and it is also exactly the case where an
-// alert matters most. "Your alerting went quiet eleven months after the
-// last deploy" is the single worst failure this component could ship.
-//
-// What makes it acceptable is that the token is narrow, not that it is
-// short-lived:
-//
-//   - `op: "event"` is checked by the ingest handler and NOTHING else
-//     accepts it. It cannot register a publisher, cannot drive the
-//     delivery drain, cannot read or write channels.
-//   - `tenant` is the publisher's own stack name, and the ingest
-//     handler takes the event's `source` from this claim rather than
-//     from the request body — so holding one publisher's token lets you
-//     forge events as that publisher and no other, which is also what
-//     a channel's `sources:` allowlist is checked against.
-//   - Rotating `signingKey` invalidates every one of these at once,
-//     which is the revocation story for all five token shapes here.
-//
-// The exposure, stated plainly: whoever can read the publisher's
-// environment can post events as that publisher until the key rotates.
-// They cannot read anything, and the blast radius is noise on a channel
-// an operator is already watching.
-func mintEventJWT(signingKey, tenant string) (string, error) {
+// It is bounded by ttl (DefaultEventTokenTTL unless the operator sets
+// eventTokenTTL). A token that never expired turned any leak of a
+// publisher's environment into a permanent forging credential with no
+// revocation short of rotating signingKey for every tenant. The failure
+// the old unbounded design guarded against (alerting going quiet long
+// after the last deploy) is covered three ways: every publisher deploy
+// re-mints, a running publisher can renew through
+// POST /api/v1/events/token before exp, and the TTL defaults to 180 days.
+// Revocation without a key rotation is NOTIFIER_EVENT_TOKENS_ISSUED_AFTER
+// on the service. The scope stays narrow: op "event", tenant = the
+// publisher's own stack.
+func mintEventJWT(signingKey, tenant string, ttl time.Duration) (string, error) {
+	if ttl <= 0 {
+		return "", errors.New("event token ttl must be positive")
+	}
 	now := time.Now().UTC()
 	claims := jwt.MapClaims{
 		"op":     "event",
 		"tenant": tenant,
 		"iat":    now.Unix(),
 		"nbf":    now.Unix(),
+		"exp":    now.Add(ttl).Unix(),
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return tok.SignedString([]byte(signingKey))
+}
+
+// DefaultEventTokenTTL matches the service's refresh lifetime.
+const DefaultEventTokenTTL = 180 * 24 * time.Hour
+
+// EventTokenTTLFromConfig reads the optional eventTokenTTL Go duration.
+// A present non-string value (a bare YAML number) is an error, not the
+// default: a number has no unit, so no reading of it is safe.
+func EventTokenTTLFromConfig(raw map[string]any) (time.Duration, error) {
+	rawVal, present := raw["eventTokenTTL"]
+	if !present || rawVal == nil {
+		return DefaultEventTokenTTL, nil
+	}
+	v, ok := rawVal.(string)
+	if !ok {
+		return 0, errors.Errorf("eventTokenTTL must be a Go duration string such as \"2160h\", got %T %v", rawVal, rawVal)
+	}
+	if strings.TrimSpace(v) == "" {
+		return DefaultEventTokenTTL, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil || d <= 0 {
+		return 0, errors.Errorf("eventTokenTTL %q must be a positive Go duration, e.g. \"2160h\"", v)
+	}
+	return d, nil
 }
 
 // TenantRecord is the request body shape for POST /api/v1/tenants/register.

@@ -17,11 +17,15 @@
 //	                                 otherwise indistinguishable from a typo.
 //	NOTIFIER_CHANNELS                JSON array of managed channel configs
 //	NOTIFIER_SELF_URL                this service's own public URL, for logs
+//	NOTIFIER_EVENT_TOKEN_TTL         lifetime of refreshed event tokens (default 4320h)
+//	NOTIFIER_EVENT_TOKENS_ISSUED_AFTER RFC3339; event tokens issued earlier are refused
+//	NOTIFIER_CHANNEL_SECRETS         JSON {channel: credential}; fills channels whose
+//	                                 token in NOTIFIER_CHANNELS is empty (secret env)
 //	NOTIFIER_COOLDOWN                per-(source,subject,kind) quiet period
 //	                                 as a Go duration; "0" disables
-//	STORAGE_TYPE                     s3 | filesystem        (default s3)
-//	STORAGE_BUCKET                   bucket for s3
-//	STORAGE_REGION                   region for s3          (default eu-central-1)
+//	STORAGE_TYPE                     s3 | gcs | filesystem  (default s3)
+//	STORAGE_BUCKET                   bucket for s3 or gcs
+//	STORAGE_REGION                   region for s3 only     (default eu-central-1)
 //	STORAGE_PREFIX                   optional key namespace
 //	STORAGE_ENDPOINT_URL             S3-compatible gateway   (optional)
 //	STORAGE_USE_PATH_STYLE           non-empty => path-style (optional)
@@ -49,6 +53,11 @@
 //	                                 (default sc-component-notifier/).
 //	GOEMBEDB_S3_REGION               region for the replication bucket (default
 //	                                 $AWS_REGION).
+//	GOEMBEDB_GCS_BUCKET              GCS replication bucket; wins over
+//	                                 GOEMBEDB_S3_BUCKET. Required on Cloud Run
+//	                                 with USE_GOEMBEDB=1.
+//	GOEMBEDB_GCS_PREFIX              key namespace under the GCS bucket (same
+//	                                 default as GOEMBEDB_S3_PREFIX).
 //	GOEMBEDB_SQLITE_DIR              local sqlite dir (default /tmp/goembedb).
 //	GOEMBEDB_REPLSET_NAME            replica-set name (default notifier).
 //	GOEMBEDB_MAX_REPLICAS            cap on slot-table entries.
@@ -250,7 +259,7 @@ func main() {
 		slog.Error("no storage backend configured (USE_GOEMBEDB unset and buildObjectStore returned nil)")
 		os.Exit(2)
 	}
-	goembedbadmin.SetStoreBackend(backendLabel(useGoEmbedb))
+	goembedbadmin.SetStoreBackend(backendLabel(useGoEmbedb, envOr("STORAGE_TYPE", "s3")))
 	prefix := os.Getenv("STORAGE_PREFIX")
 
 	managed, err := loadManagedChannels(ctx)
@@ -293,7 +302,7 @@ func main() {
 	slog.Info("starting sc-component-notifier",
 		"version", version, "commit", commit, "revision", revision,
 		"port", envOr("PORT", "8080"), "storage", target,
-		"backend", backendLabel(useGoEmbedb),
+		"backend", backendLabel(useGoEmbedb, envOr("STORAGE_TYPE", "s3")),
 		"managed_channels", len(managed), "cooldown", cooldown.String(),
 		"self_url", os.Getenv("NOTIFIER_SELF_URL"),
 		// Not the value — just whether the dashboard can be logged into
@@ -321,6 +330,12 @@ func main() {
 		}
 	}
 
+	eventTokens, err := eventTokenPolicyFromEnv([]byte(jwtSecret), os.Getenv)
+	if err != nil {
+		slog.Error("event token policy is invalid", "err", err)
+		os.Exit(2)
+	}
+
 	mux := chi.NewRouter()
 	mux.Use(middleware.RequestID)
 	mux.Use(middleware.RealIP)
@@ -331,6 +346,8 @@ func main() {
 	// post-deploy smoke can reach with no credentials at all — see
 	// api.Healthz for the pin bump that was unverifiable without it.
 	mux.Get("/healthz", api.Healthz(version))
+	// Cloud Run reserves paths ending in z on *.run.app.
+	mux.Get("/health", api.Healthz(version))
 
 	// Prometheus text-exposition. Unauthenticated: exposes process-level
 	// counters + the notifier_store_backend{backend="s3"|"goembedb"}
@@ -387,7 +404,9 @@ func main() {
 		r.Use(api.JWTMiddleware([]byte(jwtSecret)))
 		r.Post("/api/v1/tenants/register", api.TenantsRegister(tenantStore))
 		r.Get("/api/v1/tenants", api.TenantsList(tenantStore))
-		r.Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
+		r.Delete("/api/v1/tenants/{stack}", api.TenantsDeregister(tenantStore, nil))
+		r.With(eventTokens.Admit).Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
+		r.With(eventTokens.Admit).Post("/api/v1/events/token", eventTokens.Refresh())
 		r.Post("/api/v1/scheduler/delivery/tick", api.DeliveryTick(drainer, replicationTick))
 	})
 
@@ -465,6 +484,14 @@ func loadManagedChannels(ctx context.Context) ([]registry.Managed, error) {
 		return nil, fmt.Errorf("parse NOTIFIER_CHANNELS as a JSON array: %w", err)
 	}
 
+	rawSecrets, err := resolveAWSSecretARN(ctx, "NOTIFIER_CHANNEL_SECRETS", os.Getenv("NOTIFIER_CHANNEL_SECRETS"))
+	if err != nil {
+		return nil, fmt.Errorf("resolve NOTIFIER_CHANNEL_SECRETS: %w", err)
+	}
+	if err := mergeChannelSecrets(decoded, rawSecrets); err != nil {
+		return nil, err
+	}
+
 	out := make([]registry.Managed, 0, len(decoded))
 	seen := make(map[string]bool, len(decoded))
 	for i, c := range decoded {
@@ -498,6 +525,60 @@ func loadManagedChannels(ctx context.Context) ([]registry.Managed, error) {
 		})
 	}
 	return out, nil
+}
+
+// mergeChannelSecrets fills channel credentials from the
+// NOTIFIER_CHANNEL_SECRETS secret env ({channel: credential}), which the
+// plugin splits out of NOTIFIER_CHANNELS so credentials never travel as
+// plain env. A credential for an undeclared channel, or one given both
+// inline and as a secret, fails the boot: either means the two values
+// were rendered from different configs.
+func mergeChannelSecrets(decoded []managedChannelJSON, secretsJSON string) error {
+	if strings.TrimSpace(secretsJSON) == "" {
+		return nil
+	}
+	var secrets map[string]string
+	if err := json.Unmarshal([]byte(secretsJSON), &secrets); err != nil {
+		return fmt.Errorf("NOTIFIER_CHANNEL_SECRETS must be a JSON object of channel name to credential: %w", err)
+	}
+	index := make(map[string]int, len(decoded))
+	for i, c := range decoded {
+		index[c.Name] = i
+	}
+	for name, cred := range secrets {
+		i, ok := index[name]
+		if !ok {
+			return fmt.Errorf("NOTIFIER_CHANNEL_SECRETS has a credential for channel %q, which NOTIFIER_CHANNELS does not declare", name)
+		}
+		if decoded[i].Token != "" {
+			return fmt.Errorf("channel %q has a credential both in NOTIFIER_CHANNELS and NOTIFIER_CHANNEL_SECRETS", name)
+		}
+		decoded[i].Token = cred
+	}
+	return nil
+}
+
+// eventTokenPolicyFromEnv reads NOTIFIER_EVENT_TOKEN_TTL (Go duration,
+// lifetime of tokens minted by the refresh route) and
+// NOTIFIER_EVENT_TOKENS_ISSUED_AFTER (RFC3339 cut-off; older event tokens
+// are refused).
+func eventTokenPolicyFromEnv(key []byte, getenv func(string) string) (api.EventTokenPolicy, error) {
+	p := api.EventTokenPolicy{SigningKey: key}
+	if raw := strings.TrimSpace(getenv("NOTIFIER_EVENT_TOKEN_TTL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return p, fmt.Errorf("NOTIFIER_EVENT_TOKEN_TTL %q must be a positive Go duration", raw)
+		}
+		p.TTL = d
+	}
+	if raw := strings.TrimSpace(getenv("NOTIFIER_EVENT_TOKENS_ISSUED_AFTER")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return p, fmt.Errorf("NOTIFIER_EVENT_TOKENS_ISSUED_AFTER %q must be RFC3339: %w", raw, err)
+		}
+		p.MinIssuedAt = t
+	}
+	return p, nil
 }
 
 // resolveCooldown reads NOTIFIER_COOLDOWN.
@@ -542,6 +623,17 @@ func buildObjectStore(ctx context.Context) (storage.Store, string, error) {
 		}
 		return st, fmt.Sprintf("s3://%s/%s", bucket, strings.Trim(os.Getenv("STORAGE_PREFIX"), "/")), nil
 
+	case "gcs":
+		bucket := os.Getenv("STORAGE_BUCKET")
+		if bucket == "" {
+			return nil, "", errors.New("STORAGE_BUCKET is required when STORAGE_TYPE=gcs")
+		}
+		st, err := storage.NewGCSStore(ctx, bucket)
+		if err != nil {
+			return nil, "", err
+		}
+		return st, fmt.Sprintf("gs://%s/%s", bucket, strings.Trim(os.Getenv("STORAGE_PREFIX"), "/")), nil
+
 	case "filesystem":
 		path := os.Getenv("STORAGE_PATH")
 		if path == "" {
@@ -554,7 +646,7 @@ func buildObjectStore(ctx context.Context) (storage.Store, string, error) {
 		return st, "file://" + path, nil
 
 	default:
-		return nil, "", fmt.Errorf("unsupported STORAGE_TYPE %q — this build ships %q and %q", t, "s3", "filesystem")
+		return nil, "", fmt.Errorf("unsupported STORAGE_TYPE %q: this build ships s3, gcs and filesystem", t)
 	}
 }
 
@@ -565,14 +657,17 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-// backendLabel maps the USE_GOEMBEDB flag to the Prometheus label
-// value the gauge records. Centralised so the boot log and the gauge
-// agree.
-func backendLabel(useGoEmbedb bool) string {
+// backendLabel is the Prometheus label value the gauge records: goembedb,
+// or the STORAGE_TYPE serving the live store. Centralised so the boot log
+// and the gauge agree.
+func backendLabel(useGoEmbedb bool, storageType string) string {
 	if useGoEmbedb {
 		return "goembedb"
 	}
-	return "s3"
+	if storageType == "" {
+		return "s3"
+	}
+	return storageType
 }
 
 // serveMode names the branch go-aws-lambda-sdk's Start() will take, so

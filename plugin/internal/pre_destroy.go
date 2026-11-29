@@ -11,23 +11,25 @@ import (
 	scpluginv1 "github.com/simple-container-com/api/pkg/plugin/proto/v1"
 )
 
-// PreDestroy is the notifier's stub pre-destroy hook. Fire-and-forget.
+// PreDestroy logs and returns. Fire-and-forget.
 //
-// Fires when the plugin's OWN resource (`my-notifier`) is being destroyed —
-// NOT when consumers that `uses: [my-notifier]` are being destroyed. The
-// plugin bus has no proto-level "consumer removed" event; stale tenant
-// rows are reaped via the service's own last-seen TTL GC (see
-// sc-components-platform design doc §P3).
-//
-// A real component's PreDestroy stops the cron scheduler, flushes pending
-// backups to the sibling S3, drains in-flight restores. The notifier has
-// nothing to clean up; log and return.
+// SC core calls it for the component's own resource and for every child
+// (publisher) stack destroy. Deregistering the publisher here is not
+// possible with today's core: DELETE /api/v1/tenants/{stack} needs an
+// operator token or a register/deregister token for that stack, and
+// PreDestroy receives only the child's stack outputs, its client
+// descriptor and the destroy params. ComputeProcess cannot add a stack
+// output (ComputeProcessResponse has env vars, placeholders, urn and tpl
+// extensions only, and core re-exports outputs for Provision alone),
+// the signingKey lives in the parent stack, and SCCore.ResolveSecret is
+// unimplemented. The service route is ready for the day core forwards
+// such a token.
 func PreDestroy(_ context.Context, publisher *scPlugin.Publisher, req *scpluginv1.PreDestroyRequest) error {
 	publisher.Info("pre-destroy", fmt.Sprintf("notifier component resource_type=%q stack=%q env=%q",
 		req.GetResourceType(), req.GetHeader().GetStackName(), req.GetHeader().GetEnvironment()))
 
 	outputs := req.GetStackOutputs()
-	publisher.Info("pre-destroy", fmt.Sprintf("stack outputs: %d key(s) — nothing to drain for a notifier component", len(outputs)))
+	publisher.Info("pre-destroy", fmt.Sprintf("stack outputs: %d key(s); tenant deregistration is operator-driven (DELETE /api/v1/tenants/%s)", len(outputs), req.GetHeader().GetStackName()))
 
 	return nil
 }

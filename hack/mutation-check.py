@@ -719,7 +719,8 @@ MUTATIONS = [
     # the day they disagree, an operator's channel changes behaviour on a
     # plugin upgrade they did not ask for.
     ("plugin", "minSeverity resolved in the plugin, not the service", PLG_CHANNELS, PLUGIN_PKG,
-     "\tout, err := json.Marshal(channels)",
+     "\t// the summary above resolves it only for the log line.\n\tout, err := json.Marshal(channels)",
+     "\t// the summary above resolves it only for the log line.\n"
      "\tfor i := range channels {\n\t\tchannels[i].MinSeverity = channels[i].ResolvedMinSeverity()\n\t}\n"
      "\tout, err := json.Marshal(channels)",
      "TestBlankMinSeverityIsNotResolvedIntoThePayload", 1),
@@ -746,19 +747,16 @@ MUTATIONS = [
      "\t\t\ts, _ := item.(string)\n\t\t\tout = append(out, strings.TrimSpace(s))",
      "TestNonStringEntriesAreSkippedNotFatal", 1),
 
-    # The publisher's event token is minted once at deploy time and
-    # nothing re-mints it. An `exp` here is the date that publisher's
-    # alerting goes quiet — and "add an exp like every other token" is
-    # exactly the well-meaning edit that would do it.
-    ("plugin", "publisher event token given an expiry", PLG_COMPUTE, PLUGIN_PKG,
-     '\t\t"op":     "event",\n\t\t"tenant": tenant,\n\t\t"iat":    now.Unix(),\n\t\t"nbf":    now.Unix(),',
-     '\t\t"op":     "event",\n\t\t"tenant": tenant,\n\t\t"iat":    now.Unix(),\n'
-     '\t\t"exp":    now.Add(24 * time.Hour).Unix(),\n\t\t"nbf":    now.Unix(),',
-     "TestMintEventJWTNeverExpires", 1),
+    # The publisher's event token is bounded (TRAPS.md 20). Dropping exp
+    # turns a leaked publisher env into a permanent forging credential.
+    ("plugin", "publisher event token minted without expiry", PLG_COMPUTE, PLUGIN_PKG,
+     '\t\t"nbf":    now.Unix(),\n\t\t"exp":    now.Add(ttl).Unix(),',
+     '\t\t"nbf":    now.Unix(),',
+     "TestMintEventJWTIsBoundedAndScoped", 1),
 
     ("plugin", "event token minted with the register op", PLG_COMPUTE, PLUGIN_PKG,
      '\t\t"op":     "event",', '\t\t"op":     "register",',
-     "TestMintEventJWTNeverExpires", 1),
+     "TestMintEventJWTIsBoundedAndScoped", 1),
 
     # A 401/403 on registration means the signing key does not match the
     # deployed service's. Retrying it three times buries the one error
@@ -815,8 +813,8 @@ MUTATIONS = [
     # claim names, and a channel's `sources:` allowlist stops meaning what
     # it says. Invisible to a single-publisher smoke.
     ("plugin", "every consumer's token carries the same tenant", PLG_COMPUTE, PLUGIN_PKG,
-     "\teventToken, err := mintEventJWT(signingKey, stackName)",
-     "\teventToken, err := mintEventJWT(signingKey, resName)",
+     "\teventToken, err := mintEventJWT(signingKey, stackName, eventTTL)",
+     "\teventToken, err := mintEventJWT(signingKey, resName, eventTTL)",
      "TestTokensAreScopedPerConsumer", 1),
 
     # Restores the pre-2026-11-23 behaviour. It is a cold-start deadlock
@@ -841,9 +839,9 @@ MUTATIONS = [
     # alert anyone, and a notifier that silently does not notify is the
     # worst outcome available.
     ("plugin", "unresolvable service URL warns instead of failing", PLG_COMPUTE, PLUGIN_PKG,
-     "\tserviceURL, err := p.readServiceURL(input, params)\n\tif err != nil {\n"
-     '\t\treturn nil, errors.Wrapf(err, "component %q unable to resolve service URL", resName)\n\t}',
-     "\tserviceURL, _ := p.readServiceURL(input, params)",
+     "\t\tif perr != nil {\n"
+     '\t\t\treturn nil, errors.Wrapf(errors.Errorf("%v; %v", err, perr), "component %q unable to resolve service URL", resName)\n\t\t}',
+     "\t\t_ = perr",
      "TestUnresolvableWiringStillFailsTheDeploy", 1),
 
     # ------------------------------------------------------- secret-env wire
@@ -1009,6 +1007,51 @@ MUTATIONS = [
      "\t\t\tif mongox.IsNotWritablePrimary(err) {",
      "\t\t\tif err != nil || mongox.IsNotWritablePrimary(err) {",
      "TestSeed_OtherPutErrorsStayFatal", 1),
+
+    # ------------------------------------------------------- event tokens
+    # The revocation cut-off is the only way to retire event tokens
+    # without rotating the signingKey that also KEKs channel credentials.
+    ("session", "event token revocation cut-off ignored", "service/internal/api/event_token.go", API_PKG,
+     "\treturn c.IssuedAt == nil || c.IssuedAt.Time.Before(p.MinIssuedAt)",
+     "\treturn false",
+     "TestEventTokenRevocationCutoff", 1),
+
+    # Refresh must only renew an event token: a register token renewed
+    # into an event token widens what a 60-second credential can do.
+    ("session", "refresh accepts any op", "service/internal/api/event_token.go", API_PKG,
+     "\t\tif c == nil || c.Op != OpEvent {",
+     "\t\tif c == nil {",
+     "TestEventTokenRefreshRefusesOtherOps", 1),
+
+    # When X-SC-Authorization is present it is the only app credential.
+    ("session", "invalid X-SC-Authorization falls back to Authorization", JWTMW, API_PKG,
+     '\t\t\treturn strings.TrimPrefix(v, "Bearer ")\n\t\t}\n\t\treturn ""\n\t}',
+     '\t\t\treturn strings.TrimPrefix(v, "Bearer ")\n\t\t}\n\t}',
+     "TestAppAuthHeader", 1),
+
+    # A literal channel credential left in NOTIFIER_CHANNELS travels as
+    # plain env next to its secret-env copy.
+    ("plugin", "channel credential left in the plain channels env", PLG_CHANNELS, PLUGIN_PKG,
+     '\t\t\tdelete(ch, "token")\n', "",
+     "TestSplitChannelSecretsMovesLiteralCredentialsOut", 1),
+
+    # eventTokenTTL must reach the service, or refreshed tokens silently
+    # get the default lifetime.
+    ("plugin", "eventTokenTTL not forwarded to the service", PLG_MAIN, PLG_CMD_PKG,
+     '\t\t"event-token-ttl":      eventTTL.String(),\n',
+     '\t\t"event-token-ttl":      fmt.Sprint(eventTTL > 0 && false),\n',
+     "TestPreProvisionTpl_ForwardsAndValidatesEventTokenTTL", 1),
+
+    # ------------------------------------------------------- deregistration
+    # A publisher may retire only its own tenant row.
+    ("session", "deregister accepts another stack's token", "service/internal/api/tenants_deregister.go", API_PKG,
+     '&& claims.Tenant != "" && claims.Tenant == stack', "",
+     "TestTenantsDeregister_ScopedToTheOwnStack", 1),
+
+    ("session", "deregister accepts any op for the own stack", "service/internal/api/tenants_deregister.go", API_PKG,
+     "\treturn (claims.Op == OpRegister || claims.Op == OpDeregister) && claims.Tenant",
+     "\treturn claims.Tenant",
+     "TestTenantsDeregister_ScopedToTheOwnStack", 1),
 ]
 
 TEST_FILE_PREFIXES = (
@@ -1017,7 +1060,8 @@ TEST_FILE_PREFIXES = (
     "registry_test.go:", "events_ingest_test.go:", "scheduler_tick_test.go:",
     "config_test.go:", "channels_cfg_test.go:", "tenant_env_test.go:", "compute_test.go:",
     "compute_wiring_test.go:", "schema_test.go:", "migration_auth_test.go:",
-    "session_test.go:", "version_wire_test.go:",
+    "session_test.go:", "version_wire_test.go:", "event_token_test.go:",
+    "channels_split_test.go:", "tenants_deregister_test.go:", "preprovision_test.go:",
 )
 COMPILE_MARKERS = ("build failed", "undefined:", "declared and not used", "cannot use")
 

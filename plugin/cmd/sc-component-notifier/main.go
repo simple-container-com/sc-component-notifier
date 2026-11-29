@@ -180,6 +180,9 @@ var componentDefaultsJSON = func() []byte {
 			// verbatim; the service parses it once at boot and exits 2
 			// naming the offending value.
 			"NOTIFIER_COOLDOWN": "$$sc:${resource:${name}.cooldown}",
+			// Lifetime of refreshed event tokens, the operator's
+			// eventTokenTTL, so a refresh does not reset it to the default.
+			"NOTIFIER_EVENT_TOKEN_TTL": "$$sc:${resource:${name}.event-token-ttl}",
 			// go-embedb is the metadata engine, not an opt-in
 			// experiment. The colocated S3 store it replaced served
 			// read-modify-write upserts only from whichever warm
@@ -202,6 +205,42 @@ var componentDefaultsJSON = func() []byte {
 			// bare `storage: sc-notifier-data` grows a `--<env>` suffix
 			// that an operator repeating the base name does not.
 			"GOEMBEDB_S3_BUCKET": "$$sc:${resource:${name}.storage-bucket}",
+		},
+		// Channel credentials, split out of NOTIFIER_CHANNELS at
+		// PreProvision so they bind as a secret env rather than plain env.
+		"secrets": map[string]any{
+			"NOTIFIER_CHANNEL_SECRETS": "$$sc:${resource:${name}.channel-secrets-json}",
+		},
+		// Read only by the cloudrun template (CONTRACT.md section 2);
+		// aws-lambda ignores it. AWS-only env is blanked, the bucket is
+		// the same storage-bucket tpl extension, reached natively.
+		"cloudrun": map[string]any{
+			"maxInstances": 1,
+			"concurrency":  80,
+			"cpuIdle":      true,
+			// Org Domain Restricted Sharing rejects allUsers; the service has its own auth.
+			"invoker": "public-iam-disabled",
+			"storage": map[string]any{"type": "gcs"},
+			"env": map[string]any{
+				"GOEMBEDB_S3_BUCKET":  "",
+				"STORAGE_REGION":      "",
+				"GOEMBEDB_GCS_BUCKET": "$$sc:${resource:${name}.storage-bucket}",
+			},
+			"bucketRoles": []any{
+				map[string]any{"bucket": "$$sc:${resource:${name}.storage-bucket}", "role": "roles/storage.objectAdmin"},
+			},
+			"roles": []any{},
+			"schedules": []any{
+				map[string]any{
+					"name":     "nt-tick",
+					"cron":     "* * * * *",
+					"timeZone": "Etc/UTC",
+					"path":     "/api/v1/scheduler/delivery/tick",
+					"method":   "POST",
+					"body":     "{}",
+					"appToken": "$$sc:${resource:${name}.scheduler-token}",
+				},
+			},
 		},
 	}
 	// The service image this plugin version ships with; see
@@ -394,6 +433,11 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// being refused here and accepted next door. Read by
 				// the template plugin, not by this one.
 				"legacyResourceNames",
+				// Cloud Run shape and schedules (CONTRACT.md section 2).
+				"cloudrun",
+				// Lifetime of the event token minted for each publisher
+				// at deploy time (Go duration, default 4320h).
+				"eventTokenTTL",
 			}},
 		},
 
@@ -457,6 +501,36 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		raw = map[string]any{}
 	}
 
+	tpl, summaries, err := preProvisionTpl(raw, resName, env)
+	if err != nil {
+		return nil, err
+	}
+
+	return runtime.RunPreProvision(
+		stdctx, rctx,
+		api.Stack{Name: req.GetHeader().GetStackName()},
+		api.ResourceInput{Descriptor: &api.ResourceDescriptor{
+			Type: req.GetResourceType(),
+			Name: resName,
+		}},
+		pApi.ProvisionParams{},
+		func(_ *sdk.Context, _ api.Stack, _ api.ResourceInput, collector pApi.ComputeContextCollector, _ pApi.ProvisionParams) error {
+			collector.AddResourceTplExtension(resName, tpl)
+			p.progress.Info("pre-provision", fmt.Sprintf(
+				"notifier %q derived: self-url=%q bucket=%q region=%q prefix=%q cooldown=%q event-token-ttl=%q",
+				resName, tpl["self-url"], tpl["storage-bucket"], tpl["storage-region"],
+				tpl["storage-prefix"], tpl["cooldown"], tpl["event-token-ttl"],
+			))
+			logChannelSummaries(p.progress, resName, summaries)
+			return nil
+		},
+	)
+}
+
+// preProvisionTpl derives every PreProvision tpl extension from the
+// operator's config. Pure, so the whole derivation is testable without
+// a Pulumi context.
+func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string, []notifier.ChannelSummary, error) {
 	channelsJSON, summaries, cErr := notifier.ChannelsEnvJSON(raw)
 	if cErr != nil {
 		// FAIL, loudly, here. A channel that cannot send is the one
@@ -464,7 +538,19 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		// up, answer 202 to every event, and deliver nothing — which
 		// is indistinguishable from a quiet week. Provision time is the
 		// last moment an operator is still looking at the output.
-		return nil, fmt.Errorf("notifier component %q has an invalid `channels` block: %w", resName, cErr)
+		return nil, nil, fmt.Errorf("notifier component %q has an invalid `channels` block: %w", resName, cErr)
+	}
+
+	redactedChannels, channelSecrets, sErr := notifier.SplitChannelSecrets(channelsJSON)
+	if sErr != nil {
+		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, sErr)
+	}
+
+	// Validated here, not first at a publisher's ComputeProcess, and
+	// forwarded so refreshed tokens get the same lifetime as minted ones.
+	eventTTL, tErr := notifier.EventTokenTTLFromConfig(raw)
+	if tErr != nil {
+		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, tErr)
 	}
 
 	selfURL := notifier.SelfURLFromConfig(raw)
@@ -492,46 +578,23 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		// a secret inside ComponentDefaults, because those defaults
 		// ship to every operator and must not assume one stack's secret
 		// names.
-		"scheduler-token": notifier.SchedulerTokenFromConfig(raw),
-		"channels-json":   channelsJSON,
-		"cooldown":        notifier.CooldownFromConfig(raw),
+		"scheduler-token":      notifier.SchedulerTokenFromConfig(raw),
+		"channels-json":        redactedChannels,
+		"channel-secrets-json": channelSecrets,
+		"cooldown":             notifier.CooldownFromConfig(raw),
+		"event-token-ttl":      eventTTL.String(),
 	}
-
-	return runtime.RunPreProvision(
-		stdctx, rctx,
-		api.Stack{Name: req.GetHeader().GetStackName()},
-		api.ResourceInput{Descriptor: &api.ResourceDescriptor{
-			Type: req.GetResourceType(),
-			Name: resName,
-		}},
-		pApi.ProvisionParams{},
-		func(_ *sdk.Context, _ api.Stack, _ api.ResourceInput, collector pApi.ComputeContextCollector, _ pApi.ProvisionParams) error {
-			collector.AddResourceTplExtension(resName, tpl)
-			p.progress.Info("pre-provision", fmt.Sprintf(
-				"notifier %q derived: self-url=%q bucket=%q region=%q prefix=%q cooldown=%q",
-				resName, tpl["self-url"], tpl["storage-bucket"], tpl["storage-region"],
-				tpl["storage-prefix"], tpl["cooldown"],
-			))
-			logChannelSummaries(p.progress, resName, summaries)
-			return nil
-		},
-	)
+	return tpl, summaries, nil
 }
 
 // logChannelSummaries puts the configured channels in the deploy log
-// WITHOUT their credentials, and warns per channel whose credential
-// travels as a literal.
+// WITHOUT their credentials, naming where each credential travels.
 //
-// Two reasons this is worth the lines. First, "no channels" is a legal
-// deploy (the SPA can add them later, decision D3) and is indentical on
-// the outside to a channel block that silently failed to parse — so the
-// log has to say which happened. Second, a literal credential is
-// substituted by SC and travels inside NOTIFIER_CHANNELS, which lands in
-// the deployed function's environment and is readable by anyone who can
-// describe the function. That is fine for a webhook HMAC secret scoped
-// to one endpoint and poor for a bot token shared with another service,
-// so the plugin states which form was used and leaves the judgement to
-// the operator rather than refusing or quietly accepting.
+// "No channels" is a legal deploy (the SPA can add them later, decision
+// D3) and is identical on the outside to a channel block that silently
+// failed to parse, so the log has to say which happened. A literal
+// credential no longer rides in NOTIFIER_CHANNELS: SplitChannelSecrets
+// moves it into the NOTIFIER_CHANNEL_SECRETS secret env.
 func logChannelSummaries(progress *scPlugin.Publisher, resName string, summaries []notifier.ChannelSummary) {
 	if len(summaries) == 0 {
 		progress.Info("pre-provision", fmt.Sprintf(
@@ -545,13 +608,6 @@ func logChannelSummaries(progress *scPlugin.Publisher, resName string, summaries
 			"notifier %q channel %q: type=%s minSeverity=%s credential=%s",
 			resName, s.Name, s.Type, s.MinSeverity, credentialDesc(s.CredentialForm),
 		))
-		if s.CredentialForm == "literal" {
-			progress.Warn("pre-provision", fmt.Sprintf(
-				"notifier %q channel %q carries a literal credential: it travels in the deployed function's environment, readable by anyone who can describe the function. "+
-					"To keep it out of env, put a SecretsManager ARN in the field instead — the service resolves it at startup and the execution role already permits the read",
-				resName, s.Name,
-			))
-		}
 	}
 }
 
@@ -560,7 +616,7 @@ func credentialDesc(form string) string {
 	case "arn":
 		return "secretsmanager-arn (resolved at startup)"
 	case "literal":
-		return "literal (in function env)"
+		return "literal (secret env NOTIFIER_CHANNEL_SECRETS)"
 	default:
 		return "none"
 	}
@@ -576,11 +632,17 @@ func (p *notifierPlugin) Provision(stdctx context.Context, req *scpluginv1.Provi
 		return nil, err
 	}
 	defer runtime.Settle(rctx, &resp, &err)
-	p.progress.Info("provision", fmt.Sprintf(
-		"notifier component %q provisioned via the dispatched template (nothing further to do)",
-		req.GetResourceName(),
-	))
-	return &scpluginv1.ProvisionResponse{}, nil
+	if u, ok := notifier.DeployedServiceURL(req.GetDependencyOutputsJson()); ok {
+		rctx.Pulumi.Export(notifier.ServiceURLExport(req.GetResourceName()), sdk.String(u))
+		p.progress.Info("provision", fmt.Sprintf("notifier component %q: service URL %s", req.GetResourceName(), u))
+	} else {
+		p.progress.Warn("provision", fmt.Sprintf("notifier component %q: no dispatched service URL; consumers need ingress.hostname", req.GetResourceName()))
+	}
+	outputs, herr := runtime.HarvestExports(stdctx, rctx.Pulumi)
+	if herr != nil {
+		return nil, fmt.Errorf("harvest provision exports: %w", herr)
+	}
+	return &scpluginv1.ProvisionResponse{Outputs: outputs}, nil
 }
 
 // ComputeProcess fires once per publisher that lists this component in
@@ -664,17 +726,13 @@ func (p *notifierPlugin) ComputeProcess(stdctx context.Context, req *scpluginv1.
 	return resp, nil
 }
 
-// PreDestroy fires when the component's OWN resource is destroyed — NOT
-// when a publisher is.
-//
-// There is no "consumer destroyed" event on the plugin bus. The
-// consequence here is specific and worth stating: a destroyed
-// publisher's event token stays valid, because it is signed rather than
-// stored, and only a `signingKey` rotation revokes it. What that token
-// can do is POST events attributed to a stack that no longer exists, so
-// the blast radius is a misleading alert rather than access to anything.
-// The service ships DELETE /api/v1/tenants/{stack} so an operator can
-// drop the row, and a stale tenant is badged in the SPA.
+// PreDestroy fires for the component's own resource and, because SC core
+// calls every loaded plugin's PreDestroy on a child destroy too, for each
+// publisher stack being destroyed. It does not deregister the publisher:
+// the request carries no credential the service accepts (see
+// notifier.PreDestroy). A destroyed publisher's event token stays valid
+// until its exp (eventTokenTTL) or the NOTIFIER_EVENT_TOKENS_ISSUED_AFTER
+// cut-off; an operator retires the row with DELETE /api/v1/tenants/{stack}.
 func (p *notifierPlugin) PreDestroy(ctx context.Context, req *scpluginv1.PreDestroyRequest) (*scpluginv1.PreDestroyResponse, error) {
 	if err := notifier.PreDestroy(ctx, p.progress, req); err != nil {
 		p.progress.Error("pre-destroy", err.Error())
