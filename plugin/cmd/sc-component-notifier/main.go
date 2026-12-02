@@ -348,6 +348,8 @@ func schedulerTickRequest(requestID, path string) string {
 	return pApi.DefaultsSentinel + string(b)
 }
 
+var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels"}
+
 func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scpluginv1.SchemaResponse, error) {
 	return &scpluginv1.SchemaResponse{
 		PluginVersion:          "sc-component-notifier-" + version,
@@ -470,6 +472,14 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// intended steady state — no value, no route.
 				"migrationToken": "ADMIN_MIGRATION_TOKEN",
 			}},
+		},
+
+		// Read only by PreProvision and the dispatched service, never by
+		// ComputeProcess: core strips them from a consumer's view, so a
+		// consumer's secret scope need not hold them. `channels` carries
+		// the channel credentials.
+		ComponentProvisionOnlyFields: map[string]*scpluginv1.StringList{
+			notifierApi.ResourceType: {Values: provisionOnlyFields},
 		},
 	}, nil
 }
