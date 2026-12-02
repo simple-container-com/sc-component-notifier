@@ -91,6 +91,10 @@ type NotifierConfig struct {
 	// an error.
 	EventTokenTTL string `json:"eventTokenTTL,omitempty" yaml:"eventTokenTTL,omitempty"`
 
+	// DeregisterOnDestroy, when false, keeps a publisher registered after
+	// its stack is destroyed. Default true.
+	DeregisterOnDestroy *bool `json:"deregisterOnDestroy,omitempty" yaml:"deregisterOnDestroy,omitempty"`
+
 	// CloudRun is read only by the cloudrun template (scaling, env,
 	// storage, schedules, roles); aws-lambda ignores it.
 	CloudRun map[string]any `json:"cloudrun,omitempty" yaml:"cloudrun,omitempty"`

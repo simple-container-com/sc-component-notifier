@@ -442,6 +442,9 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				"eventTokenTTL",
 				// Signs operator/scheduler tokens; see ComponentSecretEnvMap.
 				"operatorSigningKey",
+				// Deregister a publisher when its stack is destroyed
+				// (default true). Read at PreDestroy, so not provision-only.
+				"deregisterOnDestroy",
 			}},
 		},
 
@@ -743,11 +746,11 @@ func (p *notifierPlugin) ComputeProcess(stdctx context.Context, req *scpluginv1.
 
 // PreDestroy fires for the component's own resource and, because SC core
 // calls every loaded plugin's PreDestroy on a child destroy too, for each
-// publisher stack being destroyed. It does not deregister the publisher:
-// the request carries no credential the service accepts (see
-// notifier.PreDestroy). A destroyed publisher's event token stays valid
-// until its exp (eventTokenTTL) or the NOTIFIER_EVENT_TOKENS_ISSUED_AFTER
-// cut-off; an operator retires the row with DELETE /api/v1/tenants/{stack}.
+// publisher stack being destroyed. On a publisher destroy it deregisters
+// the publisher unless the notifier sets deregisterOnDestroy: false (see
+// notifier.DeregisterUsed). A destroyed publisher's event token stays
+// valid until its exp (eventTokenTTL) or the
+// NOTIFIER_EVENT_TOKENS_ISSUED_AFTER cut-off.
 func (p *notifierPlugin) PreDestroy(ctx context.Context, req *scpluginv1.PreDestroyRequest) (*scpluginv1.PreDestroyResponse, error) {
 	if err := notifier.PreDestroy(ctx, p.progress, req); err != nil {
 		p.progress.Error("pre-destroy", err.Error())
