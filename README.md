@@ -43,6 +43,14 @@ the window needs a redeploy. To revoke every event token issued before a point
 in time without rotating `signingKey`, set `NOTIFIER_EVENT_TOKENS_ISSUED_AFTER`
 (RFC3339) on the service; scheduler and operator tokens are unaffected.
 
+When a publisher stack is destroyed, the plugin's PreDestroy deregisters it
+(`DELETE /api/v1/tenants/{stack}` with a short-lived `deregister` token for
+that stack only; the row is soft-deleted). Set `deregisterOnDestroy: false`
+on the component config to keep the row. A failure only warns and never
+blocks the destroy. Needs an SC core that sends
+`PreDestroyRequest.used_resources`; an older core sends none and nothing is
+deregistered.
+
 On GCP Cloud Run (the `cloudrun` template) the service answers `/health` as
 well as `/healthz`: `*.run.app` reserves paths ending in `z` and answers them
 with Google's own 404. The defaults set `invoker: public-iam-disabled` because

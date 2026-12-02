@@ -341,9 +341,13 @@ func readConsumerResources(_ api.ResourceInput) []TenantResource {
 // next few hundred milliseconds, and the retry loop's whole budget is
 // bounded well inside it.
 func mintRegisterJWT(signingKey, tenant string, lifetime time.Duration) (string, error) {
+	return mintTenantJWT(signingKey, "register", tenant, lifetime)
+}
+
+func mintTenantJWT(signingKey, op, tenant string, lifetime time.Duration) (string, error) {
 	now := time.Now().UTC()
 	claims := jwt.MapClaims{
-		"op":     "register",
+		"op":     op,
 		"tenant": tenant,
 		"iat":    now.Unix(),
 		"exp":    now.Add(lifetime).Unix(),
