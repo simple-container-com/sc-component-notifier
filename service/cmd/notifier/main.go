@@ -10,6 +10,8 @@
 //	SERVICE_JWT_SECRET               HS256 key, >= 32 bytes. Operator-set via
 //	                                 the plugin's config.signingKey. Also the
 //	                                 KEK for sealing SPA-written credentials.
+//	SERVICE_OPERATOR_JWT_SECRET      optional HS256 key for operator/scheduler
+//	                                 tokens and sessions (config.operatorSigningKey).
 //	NOTIFIER_OPERATOR_PASSWORD       shared SPA login secret. Optional: unset
 //	                                 means POST /api/v1/login answers 403 and
 //	                                 the dashboard reads nothing. The boot log
@@ -166,6 +168,20 @@ func main() {
 	if err != nil {
 		slog.Error("could not resolve NOTIFIER_OPERATOR_PASSWORD", "err", err)
 		os.Exit(2)
+	}
+
+	operatorJWTSecret, err := resolveAWSSecretARN(ctx, "SERVICE_OPERATOR_JWT_SECRET", os.Getenv("SERVICE_OPERATOR_JWT_SECRET"))
+	if err != nil {
+		slog.Error("could not resolve SERVICE_OPERATOR_JWT_SECRET", "err", err)
+		os.Exit(2)
+	}
+	keys, err := api.NewSigningKeys(jwtSecret, operatorJWTSecret)
+	if err != nil {
+		slog.Error("invalid operator signing key", "err", err)
+		os.Exit(2)
+	}
+	if keys.Operator == nil {
+		slog.Warn("SERVICE_OPERATOR_JWT_SECRET unset: operator, scheduler and other privileged tokens verify against SERVICE_JWT_SECRET, which every consumer holds; set config.operatorSigningKey")
 	}
 
 	sealer, err := crypto.NewSealer([]byte(jwtSecret))
@@ -387,7 +403,7 @@ func main() {
 	// constant-time compare — no accounts, no lockout, same as the other
 	// two Components (D5).
 	session := &api.SessionConfig{
-		SigningKey:       []byte(jwtSecret),
+		SigningKey:       keys.ForOp(api.OpOperator),
 		OperatorPassword: operatorPassword,
 		// Secure cookies except in local HTTP development. Lambda is
 		// always behind TLS, so this is on in every deployed shape.
@@ -401,7 +417,7 @@ func main() {
 	mux.Post("/api/v1/logout", session.Logout)
 
 	mux.Group(func(r chi.Router) {
-		r.Use(api.JWTMiddleware([]byte(jwtSecret)))
+		r.Use(api.KeyedJWTMiddleware(keys))
 		r.Post("/api/v1/tenants/register", api.TenantsRegister(tenantStore))
 		r.Get("/api/v1/tenants", api.TenantsList(tenantStore))
 		r.Delete("/api/v1/tenants/{stack}", api.TenantsDeregister(tenantStore, nil))

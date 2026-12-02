@@ -348,7 +348,7 @@ func schedulerTickRequest(requestID, path string) string {
 	return pApi.DefaultsSentinel + string(b)
 }
 
-var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels"}
+var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey"}
 
 func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scpluginv1.SchemaResponse, error) {
 	return &scpluginv1.SchemaResponse{
@@ -440,6 +440,8 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// Lifetime of the event token minted for each publisher
 				// at deploy time (Go duration, default 4320h).
 				"eventTokenTTL",
+				// Signs operator/scheduler tokens; see ComponentSecretEnvMap.
+				"operatorSigningKey",
 			}},
 		},
 
@@ -471,6 +473,9 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// Opt-in, and the only entry whose absence is the
 				// intended steady state — no value, no route.
 				"migrationToken": "ADMIN_MIGRATION_TOKEN",
+				// Verifies operator/scheduler tokens instead of signingKey,
+				// which every publisher holds. Provision-only.
+				"operatorSigningKey": "SERVICE_OPERATOR_JWT_SECRET",
 			}},
 		},
 

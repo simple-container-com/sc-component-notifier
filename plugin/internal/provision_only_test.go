@@ -60,10 +60,15 @@ func TestProcess_SucceedsWithoutProvisionOnlyFields(t *testing.T) {
 		"operatorPassword": "op-pass",
 		"schedulerToken":   "sched-token",
 		"migrationToken":   "mig-token",
-		"channels":         []any{map[string]any{"name": "ops", "type": "telegram", "token": "tg-token", "chatId": "1"}},
+		// Must not be read: a token signed with it would be refused.
+		"operatorSigningKey": "operator-signing-key",
+		"channels":           []any{map[string]any{"name": "ops", "type": "telegram", "token": "tg-token", "chatId": "1"}},
 	}
 	Expect(runProcessWith(t, componentRawInput("app--staging", full), newCollector("app--staging"),
 		ProcessorConfig{HTTPClient: srv.Client()})).To(Succeed())
 	Expect(bodies).To(HaveLen(2))
+	_, err = jwt.Parse(tokens[1], func(*jwt.Token) (any, error) { return []byte(testSigningKey), nil },
+		jwt.WithValidMethods([]string{"HS256"}))
+	Expect(err).ToNot(HaveOccurred(), "register token not signed with signingKey when operatorSigningKey is present")
 	Expect(bodies[1]).To(Equal(bodies[0]), "provision-only keys changed what ComputeProcess registers")
 }
