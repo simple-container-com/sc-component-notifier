@@ -443,7 +443,7 @@ MUTATIONS = [
     ("ingest", "tenant-less token accepted", INGEST, API_PKG,
      '\t\tif ev.Source == "" {\n\t\t\thttp.Error(w, "forbidden: token carries no tenant claim", http.StatusForbidden)',
      '\t\tif false {\n\t\t\thttp.Error(w, "forbidden: token carries no tenant claim", http.StatusForbidden)',
-     "TestEventsIngest_RejectsTokenWithoutTenant", 1),
+     "TestEventsIngest_HandlerRejectsClaimsWithoutTenant", 1),
 
     ("ingest", "unknown severity accepted", INGEST, API_PKG,
      "if !channel.KnownSeverity(ev.Severity) {", "if false && !channel.KnownSeverity(ev.Severity) {",

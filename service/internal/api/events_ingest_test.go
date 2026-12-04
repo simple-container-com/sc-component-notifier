@@ -327,6 +327,25 @@ func TestEventsIngest_RejectsTokenWithoutTenant(t *testing.T) {
 	Expect(f.deliveries(t)).To(BeEmpty())
 }
 
+// The middleware rejects a tenant-less token first; the handler keeps its
+// own check in case it is ever mounted behind another verifier.
+func TestEventsIngest_HandlerRejectsClaimsWithoutTenant(t *testing.T) {
+	RegisterTestingT(t)
+	f := newIngestFixture(t, nil, oneChannel())
+	h := EventsIngest(f.store, events.NewRouter(f.store, -1), f.routes, f.tenants, nil)
+
+	buf, err := json.Marshal(validEvent())
+	Expect(err).ToNot(HaveOccurred())
+	req := httptest.NewRequest("POST", "/api/v1/events", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), claimsKey{}, &Claims{Op: "event"}))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	Expect(rr.Code).To(Equal(http.StatusForbidden))
+	Expect(f.deliveries(t)).To(BeEmpty())
+}
+
 // --- Lazy tenant registration (hazard 6) ---------------------------------
 //
 // The publisher's plugin push-registers at deploy time, but that call is
