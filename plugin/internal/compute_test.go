@@ -121,7 +121,7 @@ func claimsOf(t *testing.T, tok string) jwt.MapClaims {
 func TestMintRegisterJWT(t *testing.T) {
 	RegisterTestingT(t)
 
-	tok, err := mintRegisterJWT(testSigningKey, "my-publisher-stack", registerJWTTTL)
+	tok, err := mintRegisterJWT(testSigningKey, "my-publisher-stack", "my-project", registerJWTTTL)
 	Expect(err).ToNot(HaveOccurred())
 	// HS256 JWTs are 3 base64url segments separated by dots.
 	Expect(strings.Count(tok, ".")).To(Equal(2))
@@ -129,6 +129,7 @@ func TestMintRegisterJWT(t *testing.T) {
 	claims := claimsOf(t, tok)
 	Expect(claims["op"]).To(Equal("register"), "the registration token must not be usable to ingest events")
 	Expect(claims["tenant"]).To(Equal("my-publisher-stack"))
+	Expect(claims["project"]).To(Equal("my-project"))
 	Expect(claims).To(HaveKey("exp"), "the registration token is spent within a second and must expire")
 }
 
@@ -136,17 +137,18 @@ func TestMintRegisterJWT(t *testing.T) {
 func TestMintEventJWTIsBoundedAndScoped(t *testing.T) {
 	RegisterTestingT(t)
 
-	tok, err := mintEventJWT(testSigningKey, "my-publisher-stack", 48*time.Hour)
+	tok, err := mintEventJWT(testSigningKey, "my-publisher-stack", "my-project", 48*time.Hour)
 	Expect(err).ToNot(HaveOccurred())
 
 	claims := claimsOf(t, tok)
 	Expect(claims["op"]).To(Equal("event"), "the publisher's token must not be able to register or drive the drain")
 	Expect(claims["tenant"]).To(Equal("my-publisher-stack"))
+	Expect(claims["project"]).To(Equal("my-project"))
 	Expect(claims).To(HaveKey("exp"))
 	exp := time.Unix(int64(claims["exp"].(float64)), 0)
 	Expect(exp).To(BeTemporally("~", time.Now().Add(48*time.Hour), time.Minute))
 
-	_, err = mintEventJWT(testSigningKey, "x", 0)
+	_, err = mintEventJWT(testSigningKey, "x", "", 0)
 	Expect(err).To(HaveOccurred(), "an unbounded event token must not be mintable")
 }
 
@@ -174,4 +176,16 @@ func TestEventTokenTTLFromConfig_NonStringIsAnError(t *testing.T) {
 		_, err := EventTokenTTLFromConfig(map[string]any{"eventTokenTTL": bad})
 		Expect(err).To(HaveOccurred(), "%T must not silently fall back to the default", bad)
 	}
+}
+
+// An older core sends no project_name: no tenant token then carries a
+// project claim, so the service can still take it as legacy.
+func TestMintTokensOmitAnEmptyProject(t *testing.T) {
+	RegisterTestingT(t)
+	reg, err := mintRegisterJWT(testSigningKey, "my-publisher-stack", "", registerJWTTTL)
+	Expect(err).ToNot(HaveOccurred())
+	ev, err := mintEventJWT(testSigningKey, "my-publisher-stack", "", time.Hour)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(claimsOf(t, reg)).ToNot(HaveKey("project"))
+	Expect(claimsOf(t, ev)).ToNot(HaveKey("project"))
 }

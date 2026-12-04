@@ -726,9 +726,7 @@ func (p *notifierPlugin) ComputeProcess(stdctx context.Context, req *scpluginv1.
 		return &scpluginv1.ComputeProcessResponse{}, nil
 	}
 
-	processor := notifier.NewProcessor(notifier.ProcessorConfig{
-		Progress: p.progress,
-	})
+	processor := notifier.NewProcessor(p.processorConfig(req))
 
 	// WithIncomingEnvVars seeds the collector from the shared compute
 	// context, so this processor sees env emitted by PRECEDING `uses:`
@@ -748,6 +746,15 @@ func (p *notifierPlugin) ComputeProcess(stdctx context.Context, req *scpluginv1.
 	}
 	p.progress.Info("compute-process", fmt.Sprintf("emitted %d env var(s)", len(resp.GetEnvVars())))
 	return resp, nil
+}
+
+// processorConfig carries the header's project into every tenant token the
+// processor mints.
+func (p *notifierPlugin) processorConfig(req *scpluginv1.ComputeProcessRequest) notifier.ProcessorConfig {
+	return notifier.ProcessorConfig{
+		Progress: p.progress,
+		Project:  req.GetHeader().GetProjectName(),
+	}
 }
 
 // PreDestroy fires for the component's own resource and, because SC core

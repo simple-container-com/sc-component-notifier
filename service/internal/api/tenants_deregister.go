@@ -20,6 +20,8 @@ import (
 // tenant; a publisher only itself, with a register or deregister token
 // whose tenant claim is exactly the path's stack. Event tokens are not
 // accepted: they are long-lived and sit in the publisher's environment.
+// A publisher's deregister keeps (or first sets) the tenant's project
+// binding; an operator's removes it, which is how a tenant is unbound.
 func TenantsDeregister(store tenant.Store, now func() time.Time) http.HandlerFunc {
 	if now == nil {
 		now = time.Now
@@ -30,7 +32,8 @@ func TenantsDeregister(store tenant.Store, now func() time.Time) http.HandlerFun
 			writeErr(w, http.StatusBadRequest, "stack path param required")
 			return
 		}
-		if !mayDeregister(ClaimsFromContext(r.Context()), stack) {
+		claims := ClaimsFromContext(r.Context())
+		if !mayDeregister(claims, stack) {
 			writeErr(w, http.StatusForbidden, "token must be an operator token, or a register/deregister token for this stack")
 			return
 		}
@@ -43,6 +46,16 @@ func TenantsDeregister(store tenant.Store, now func() time.Time) http.HandlerFun
 			writeErr(w, http.StatusNotFound, "tenant not registered")
 			return
 		}
+		if claims.Op == OpOperator {
+			rec.Project = ""
+		} else {
+			if !tenantProjectAllowed(w, claims, rec.Project) {
+				return
+			}
+			if rec.Project == "" {
+				rec.Project = claims.bindProject()
+			}
+		}
 		at := now().UTC()
 		rec.SoftDeleted = true
 		rec.DeregisteredAt = &at
@@ -51,7 +64,7 @@ func TenantsDeregister(store tenant.Store, now func() time.Time) http.HandlerFun
 			writeErr(w, http.StatusInternalServerError, "deregister failed")
 			return
 		}
-		slog.Info("tenant deregistered", "stackName", stack, "by", ClaimsFromContext(r.Context()).Op)
+		slog.Info("tenant deregistered", "stackName", stack, "by", claims.Op)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "stackName": stack, "deregisteredAt": at})
 	}
 }

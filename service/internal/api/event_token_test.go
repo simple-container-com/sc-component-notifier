@@ -53,7 +53,7 @@ func TestEventTokenRefreshKeepsTenantAndBoundsLifetime(t *testing.T) {
 	Expect(resp.ExpiresAt).To(Equal(now.Add(48 * time.Hour)))
 
 	claims := &Claims{}
-	_, err := jwt.ParseWithClaims(resp.Token, claims, func(*jwt.Token) (any, error) { return tenantSigningKey([]byte(testKey), "pub-a"), nil },
+	_, err := jwt.ParseWithClaims(resp.Token, claims, func(*jwt.Token) (any, error) { return []byte(testKey), nil },
 		jwt.WithTimeFunc(func() time.Time { return now }))
 	Expect(err).ToNot(HaveOccurred())
 	Expect(claims.Op).To(Equal(OpEvent))
@@ -134,7 +134,7 @@ func TestAppAuthHeader(t *testing.T) {
 
 func TestMintEventTokenRefusesNonPositiveTTL(t *testing.T) {
 	for _, ttl := range []time.Duration{0, -time.Hour} {
-		if tok, _, err := MintEventToken([]byte("k"), "t", ttl, time.Now()); err == nil {
+		if tok, _, err := MintEventToken([]byte("k"), "t", "", ttl, time.Now()); err == nil {
 			t.Fatalf("ttl %s minted an already-expired token %q", ttl, tok)
 		}
 	}

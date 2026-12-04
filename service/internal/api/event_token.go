@@ -65,20 +65,25 @@ func (p EventTokenPolicy) Admit(next http.Handler) http.Handler {
 	})
 }
 
-// MintEventToken signs an op:"event" token for tenant valid for ttl.
-func MintEventToken(key []byte, tenant string, ttl time.Duration, now time.Time) (string, time.Time, error) {
+// MintEventToken signs an op:"event" token for tenant valid for ttl,
+// carrying project as its project claim when set.
+func MintEventToken(key []byte, tenant, project string, ttl time.Duration, now time.Time) (string, time.Time, error) {
 	if ttl <= 0 {
 		return "", time.Time{}, errors.New("event token ttl must be positive")
 	}
 	now = now.UTC()
 	exp := now.Add(ttl)
-	s, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"op":     OpEvent,
 		"tenant": tenant,
 		"iat":    now.Unix(),
 		"nbf":    now.Unix(),
 		"exp":    exp.Unix(),
-	}).SignedString(key)
+	}
+	if project != "" {
+		claims["project"] = project
+	}
+	s, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 	return s, exp, err
 }
 
@@ -89,10 +94,13 @@ type EventTokenRefreshResponse struct {
 }
 
 // Refresh exchanges a valid, unrevoked event token for a fresh one for
-// the SAME tenant, signed with that tenant's derived key (SigningKey is
-// the master). The tenant comes from the presented token only, so a
-// publisher cannot widen its scope. Legacy tokens without exp are
-// accepted here, which is their migration path to bounded tokens.
+// the SAME tenant and project, signed with that project's derived key
+// (SigningKey is the master). Tenant and project come from the presented
+// token only, so a publisher cannot widen its scope. A token accepted as
+// legacy (master-signed) is refreshed as one: its project claim is
+// unauthenticated, so it never yields a project-key token. Legacy tokens
+// without exp are accepted here, which is their migration path to bounded
+// tokens.
 func (p EventTokenPolicy) Refresh() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c := ClaimsFromContext(r.Context())
@@ -108,7 +116,11 @@ func (p EventTokenPolicy) Refresh() http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "event token revoked: issued before the rotation cut-off; redeploy the publisher")
 			return
 		}
-		tok, exp, err := MintEventToken(tenantSigningKey(p.SigningKey, c.Tenant), c.Tenant, p.ttl(), p.now())
+		key := projectSigningKey(p.SigningKey, c.Project)
+		if c.legacy {
+			key = p.SigningKey
+		}
+		tok, exp, err := MintEventToken(key, c.Tenant, c.Project, p.ttl(), p.now())
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "could not mint token")
 			return

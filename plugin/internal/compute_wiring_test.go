@@ -345,3 +345,22 @@ func TestUnresolvableWiringStillFailsTheDeploy(t *testing.T) {
 	Expect(err.Error()).To(ContainSubstring("signingKey"))
 	Expect(c2.SecretEnvVariables()).To(BeEmpty(), "a token was injected without a key to sign it")
 }
+
+// Both tokens Process mints carry the header's project as their project
+// claim: the publisher's event token, and the register token it pushes.
+func TestProcessMintsTheProjectClaim(t *testing.T) {
+	RegisterTestingT(t)
+	var regTok atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		regTok.Store(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := newCollector("my-backup")
+	Expect(runProcessWith(t, consumerInput("my-backup", srv.URL), c, ProcessorConfig{HTTPClient: srv.Client(), Project: "my-project"})).To(Succeed())
+	Expect(claimsOf(t, envVar(t, c.SecretEnvVariables(), "SC_NOTIFY_TOKEN").Value)["project"]).To(Equal("my-project"))
+	tok, _ := regTok.Load().(string)
+	Expect(tok).ToNot(BeEmpty(), "Process did not push-register")
+	Expect(claimsOf(t, tok)["project"]).To(Equal("my-project"))
+}

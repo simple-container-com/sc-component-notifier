@@ -73,6 +73,10 @@ var backoffSeconds = []int{1, 2, 4}
 type ProcessorConfig struct {
 	Progress   *scPlugin.Publisher
 	HTTPClient *http.Client // nil → use default
+
+	// Project is RequestHeader.project_name, carried as the project claim
+	// of every tenant token. Empty against an older SC core.
+	Project string
 }
 
 // Processor is the ComputeProcessor for a `uses: [my-notifier]` consumer.
@@ -132,7 +136,7 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 		return nil, errors.Wrapf(err, "component %q unable to resolve signingKey", resName)
 	}
 
-	registerToken, err := mintRegisterJWT(signingKey, stackName, registerJWTTTL)
+	registerToken, err := mintRegisterJWT(signingKey, stackName, p.cfg.Project, registerJWTTTL)
 	if err != nil {
 		return nil, errors.Wrap(err, "mint the registration JWT")
 	}
@@ -140,7 +144,7 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 	if err != nil {
 		return nil, errors.Wrapf(err, "component %q", resName)
 	}
-	eventToken, err := mintEventJWT(signingKey, stackName, eventTTL)
+	eventToken, err := mintEventJWT(signingKey, stackName, p.cfg.Project, eventTTL)
 	if err != nil {
 		return nil, errors.Wrap(err, "mint the publisher's event JWT")
 	}
@@ -340,11 +344,11 @@ func readConsumerResources(_ api.ResourceInput) []TenantResource {
 // 60 seconds is generous: this plugin spends the token itself, in the
 // next few hundred milliseconds, and the retry loop's whole budget is
 // bounded well inside it.
-func mintRegisterJWT(signingKey, tenant string, lifetime time.Duration) (string, error) {
-	return mintTenantJWT(signingKey, "register", tenant, lifetime)
+func mintRegisterJWT(signingKey, tenant, project string, lifetime time.Duration) (string, error) {
+	return mintTenantJWT(signingKey, "register", tenant, project, lifetime)
 }
 
-func mintTenantJWT(signingKey, op, tenant string, lifetime time.Duration) (string, error) {
+func mintTenantJWT(signingKey, op, tenant, project string, lifetime time.Duration) (string, error) {
 	now := time.Now().UTC()
 	claims := jwt.MapClaims{
 		"op":     op,
@@ -353,6 +357,7 @@ func mintTenantJWT(signingKey, op, tenant string, lifetime time.Duration) (strin
 		"exp":    now.Add(lifetime).Unix(),
 		"nbf":    now.Unix(),
 	}
+	withProject(claims, project)
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return tok.SignedString([]byte(signingKey))
 }
@@ -371,7 +376,7 @@ func mintTenantJWT(signingKey, op, tenant string, lifetime time.Duration) (strin
 // Revocation without a key rotation is NOTIFIER_EVENT_TOKENS_ISSUED_AFTER
 // on the service. The scope stays narrow: op "event", tenant = the
 // publisher's own stack.
-func mintEventJWT(signingKey, tenant string, ttl time.Duration) (string, error) {
+func mintEventJWT(signingKey, tenant, project string, ttl time.Duration) (string, error) {
 	if ttl <= 0 {
 		return "", errors.New("event token ttl must be positive")
 	}
@@ -383,8 +388,17 @@ func mintEventJWT(signingKey, tenant string, ttl time.Duration) (string, error) 
 		"nbf":    now.Unix(),
 		"exp":    now.Add(ttl).Unix(),
 	}
+	withProject(claims, project)
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return tok.SignedString([]byte(signingKey))
+}
+
+// withProject adds the project claim the service picks the verification key
+// from. Without one (an older core) the token only passes as legacy.
+func withProject(claims jwt.MapClaims, project string) {
+	if project != "" {
+		claims["project"] = project
+	}
 }
 
 // DefaultEventTokenTTL matches the service's refresh lifetime.
