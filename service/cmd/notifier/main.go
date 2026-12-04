@@ -180,6 +180,14 @@ func main() {
 		slog.Error("invalid operator signing key", "err", err)
 		os.Exit(2)
 	}
+	keys.AcceptLegacyTenant, err = api.ParseAcceptLegacyTenantKey(os.Getenv("SERVICE_ACCEPT_LEGACY_TENANT_KEY"))
+	if err != nil {
+		slog.Error("invalid SERVICE_ACCEPT_LEGACY_TENANT_KEY", "err", err)
+		os.Exit(2)
+	}
+	if keys.AcceptLegacyTenant {
+		slog.Warn("SERVICE_ACCEPT_LEGACY_TENANT_KEY: tenant tokens signed with the master SERVICE_JWT_SECRET are still accepted; set config.acceptLegacyTenantKey: false once every consumer holds its derived key")
+	}
 	if keys.Operator == nil {
 		slog.Warn("SERVICE_OPERATOR_JWT_SECRET unset: operator, scheduler and other privileged tokens verify against SERVICE_JWT_SECRET, which every consumer holds; set config.operatorSigningKey")
 	}

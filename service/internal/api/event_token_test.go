@@ -53,7 +53,7 @@ func TestEventTokenRefreshKeepsTenantAndBoundsLifetime(t *testing.T) {
 	Expect(resp.ExpiresAt).To(Equal(now.Add(48 * time.Hour)))
 
 	claims := &Claims{}
-	_, err := jwt.ParseWithClaims(resp.Token, claims, func(*jwt.Token) (any, error) { return []byte(testKey), nil },
+	_, err := jwt.ParseWithClaims(resp.Token, claims, func(*jwt.Token) (any, error) { return tenantSigningKey([]byte(testKey), "pub-a"), nil },
 		jwt.WithTimeFunc(func() time.Time { return now }))
 	Expect(err).ToNot(HaveOccurred())
 	Expect(claims.Op).To(Equal(OpEvent))
@@ -69,7 +69,7 @@ func TestEventTokenRefreshRefusesOtherOps(t *testing.T) {
 		Expect(rr.Code).To(Equal(http.StatusForbidden), "op %q could mint an event token", op)
 	}
 	rr := post(eventTokenMux(p), "/api/v1/events/token", "Authorization", mintOpJWT(t, "event", ""))
-	Expect(rr.Code).To(Equal(http.StatusForbidden))
+	Expect(rr.Code).To(Equal(http.StatusUnauthorized))
 }
 
 func TestEventTokenExpiredIsRejected(t *testing.T) {

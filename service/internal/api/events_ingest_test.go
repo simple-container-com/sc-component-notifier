@@ -316,12 +316,32 @@ func TestEventsIngest_PublisherEventTimeIsPreserved(t *testing.T) {
 // A token with no tenant claim cannot have its source filled in, and an
 // event with an empty source is unattributable. 403, not a blank
 // source — the latter would show up in Telegram as a message from
-// nowhere.
+// nowhere. The auth middleware already refuses it: a tenant op's key is
+// derived from the tenant claim, so there is no key to verify against.
 func TestEventsIngest_RejectsTokenWithoutTenant(t *testing.T) {
 	RegisterTestingT(t)
 	f := newIngestFixture(t, nil, oneChannel())
 
 	rr := f.post(t, "event", "", validEvent())
+	Expect(rr.Code).To(Equal(http.StatusUnauthorized))
+	Expect(f.deliveries(t)).To(BeEmpty())
+}
+
+// The middleware rejects a tenant-less token first; the handler keeps its
+// own check in case it is ever mounted behind another verifier.
+func TestEventsIngest_HandlerRejectsClaimsWithoutTenant(t *testing.T) {
+	RegisterTestingT(t)
+	f := newIngestFixture(t, nil, oneChannel())
+	h := EventsIngest(f.store, events.NewRouter(f.store, -1), f.routes, f.tenants, nil)
+
+	buf, err := json.Marshal(validEvent())
+	Expect(err).ToNot(HaveOccurred())
+	req := httptest.NewRequest("POST", "/api/v1/events", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), claimsKey{}, &Claims{Op: "event"}))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
 	Expect(rr.Code).To(Equal(http.StatusForbidden))
 	Expect(f.deliveries(t)).To(BeEmpty())
 }

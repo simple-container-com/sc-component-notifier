@@ -57,6 +57,13 @@ type NotifierConfig struct {
 	// consumer holding SigningKey cannot mint them. Provision-only.
 	OperatorSigningKey string `json:"operatorSigningKey,omitempty" yaml:"operatorSigningKey,omitempty"`
 
+	// AcceptLegacyTenantKey, true unless set to false, also accepts tenant
+	// tokens signed with the master SigningKey instead of the tenant's
+	// derived key, logging a warning naming the tenant. A transition switch:
+	// set it false once every consumer's scope holds its derived key. To be
+	// removed in a later release. Provision-only.
+	AcceptLegacyTenantKey *bool `json:"acceptLegacyTenantKey,omitempty" yaml:"acceptLegacyTenantKey,omitempty"`
+
 	// Env is an optional map of plain env vars to inject into the
 	// deployed container (merged with the template's own env; plugin
 	// values win on key collisions). Per the §P1 component_allowed_overrides

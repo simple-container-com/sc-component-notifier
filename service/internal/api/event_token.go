@@ -89,7 +89,8 @@ type EventTokenRefreshResponse struct {
 }
 
 // Refresh exchanges a valid, unrevoked event token for a fresh one for
-// the SAME tenant. The tenant comes from the presented token only, so a
+// the SAME tenant, signed with that tenant's derived key (SigningKey is
+// the master). The tenant comes from the presented token only, so a
 // publisher cannot widen its scope. Legacy tokens without exp are
 // accepted here, which is their migration path to bounded tokens.
 func (p EventTokenPolicy) Refresh() http.HandlerFunc {
@@ -107,7 +108,7 @@ func (p EventTokenPolicy) Refresh() http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "event token revoked: issued before the rotation cut-off; redeploy the publisher")
 			return
 		}
-		tok, exp, err := MintEventToken(p.SigningKey, c.Tenant, p.ttl(), p.now())
+		tok, exp, err := MintEventToken(tenantSigningKey(p.SigningKey, c.Tenant), c.Tenant, p.ttl(), p.now())
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "could not mint token")
 			return
