@@ -1038,8 +1038,8 @@ MUTATIONS = [
     # eventTokenTTL must reach the service, or refreshed tokens silently
     # get the default lifetime.
     ("plugin", "eventTokenTTL not forwarded to the service", PLG_MAIN, PLG_CMD_PKG,
-     '\t\t"event-token-ttl":      eventTTL.String(),\n',
-     '\t\t"event-token-ttl":      fmt.Sprint(eventTTL > 0 && false),\n',
+     '\t\t"event-token-ttl":          eventTTL.String(),\n',
+     '\t\t"event-token-ttl":          fmt.Sprint(eventTTL > 0 && false),\n',
      "TestPreProvisionTpl_ForwardsAndValidatesEventTokenTTL", 1),
 
     # ------------------------------------------------------- deregistration
