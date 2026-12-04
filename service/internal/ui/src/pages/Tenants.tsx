@@ -18,7 +18,9 @@ export function Tenants() {
     return <p style={{ color: '#c00' }}>Error fetching tenants: {describeError(error)}</p>
   }
 
-  const tenants = data?.tenants ?? []
+  const tenants = [...(data?.tenants ?? [])].sort(
+    (a, b) => Number(a.softDeleted ?? false) - Number(b.softDeleted ?? false),
+  )
   if (tenants.length === 0) {
     return (
       <div>
@@ -48,14 +50,35 @@ export function Tenants() {
         </thead>
         <tbody>
           {tenants.map((t) => (
-            <tr key={t.stackName} style={{ borderBottom: '1px solid #eee' }}>
+            <tr
+              key={t.stackName}
+              style={{
+                borderBottom: '1px solid #eee',
+                backgroundColor: t.softDeleted ? '#fafafa' : undefined,
+                color: t.softDeleted ? '#666' : undefined,
+              }}
+            >
               <td style={{ padding: '0.5rem', fontFamily: 'monospace' }}>{t.stackName}</td>
               <td style={{ padding: '0.5rem' }}>{t.version}</td>
               <td style={{ padding: '0.5rem' }}>{t.resources?.length ?? 0}</td>
               <td style={{ padding: '0.5rem', fontFamily: 'monospace', fontSize: '0.9em' }}>
                 {new Date(t.lastSeenAt).toISOString()}
               </td>
-              <td style={{ padding: '0.5rem' }}>{t.softDeleted ? 'deleted' : 'active'}</td>
+              <td style={{ padding: '0.5rem' }}>
+                {t.softDeleted ? (
+                  <span
+                    style={{
+                      display: 'inline-block',
+                      border: '1px solid #ddd',
+                      borderRadius: '0.25rem',
+                      padding: '0.15rem 0.4rem',
+                      fontSize: '0.85em',
+                    }}
+                  >
+                    deregistered{t.deregisteredAt && <> <time dateTime={t.deregisteredAt}>{t.deregisteredAt}</time></>}
+                  </span>
+                ) : 'active'}
+              </td>
             </tr>
           ))}
         </tbody>

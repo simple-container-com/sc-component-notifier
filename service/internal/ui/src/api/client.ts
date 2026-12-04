@@ -29,6 +29,7 @@ export interface TenantRecord {
   createdAt: string
   lastSeenAt: string
   softDeleted?: boolean
+  deregisteredAt?: string
 }
 
 export interface TenantsResponse {
