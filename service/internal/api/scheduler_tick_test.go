@@ -39,7 +39,7 @@ func tickRep(t *testing.T, drainer Draining, rep func(context.Context) error, op
 		JWTMiddleware([]byte(testKey))(DeliveryTick(drainer, rep)))
 
 	req := httptest.NewRequest("POST", "/api/v1/scheduler/delivery/tick", nil)
-	req.Header.Set("Authorization", "Bearer "+mintOpJWT(t, op, ""))
+	req.Header.Set("Authorization", "Bearer "+mintOpJWT(t, op, "my-backup"))
 	rr := httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
 	return rr

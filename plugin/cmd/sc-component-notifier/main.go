@@ -52,6 +52,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/go-hclog"
@@ -162,6 +163,8 @@ var componentDefaultsJSON = func() []byte {
 			// whose "open the dashboard" link is missing is half an
 			// alert.
 			"NOTIFIER_SELF_URL": "$$sc:${resource:${name}.self-url}",
+			// Transition switch for master-signed tenant tokens.
+			"SERVICE_ACCEPT_LEGACY_TENANT_KEY": "$$sc:${resource:${name}.accept-legacy-tenant-key}",
 			// Storage wiring. STORAGE_* rather than NOTIFIER_S3_*: the
 			// generic storage-block → env translation in sc-plugin-aws
 			// already emits these names, and sc-component-backup lost a
@@ -348,7 +351,7 @@ func schedulerTickRequest(requestID, path string) string {
 	return pApi.DefaultsSentinel + string(b)
 }
 
-var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey"}
+var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey", "acceptLegacyTenantKey"}
 
 func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scpluginv1.SchemaResponse, error) {
 	return &scpluginv1.SchemaResponse{
@@ -442,6 +445,8 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				"eventTokenTTL",
 				// Signs operator/scheduler tokens; see ComponentSecretEnvMap.
 				"operatorSigningKey",
+				// Also accept master-signed tenant tokens. Provision-only.
+				"acceptLegacyTenantKey",
 				// Deregister a publisher when its stack is destroyed
 				// (default true). Read at PreDestroy, so not provision-only.
 				"deregisterOnDestroy",
@@ -596,11 +601,12 @@ func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string
 		// a secret inside ComponentDefaults, because those defaults
 		// ship to every operator and must not assume one stack's secret
 		// names.
-		"scheduler-token":      notifier.SchedulerTokenFromConfig(raw),
-		"channels-json":        redactedChannels,
-		"channel-secrets-json": channelSecrets,
-		"cooldown":             notifier.CooldownFromConfig(raw),
-		"event-token-ttl":      eventTTL.String(),
+		"scheduler-token":          notifier.SchedulerTokenFromConfig(raw),
+		"accept-legacy-tenant-key": acceptLegacyTenantKey(raw),
+		"channels-json":            redactedChannels,
+		"channel-secrets-json":     channelSecrets,
+		"cooldown":                 notifier.CooldownFromConfig(raw),
+		"event-token-ttl":          eventTTL.String(),
 	}
 	return tpl, summaries, nil
 }
@@ -820,4 +826,17 @@ func main() {
 			Output: os.Stderr,
 		}),
 	})
+}
+
+// acceptLegacyTenantKey is "true" unless the operator set acceptLegacyTenantKey: false.
+func acceptLegacyTenantKey(raw map[string]any) string {
+	switch v := raw["acceptLegacyTenantKey"].(type) {
+	case bool:
+		return strconv.FormatBool(v)
+	case string:
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return strconv.FormatBool(b)
+		}
+	}
+	return "true"
 }

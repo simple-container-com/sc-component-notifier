@@ -1052,6 +1052,51 @@ MUTATIONS = [
      "\treturn (claims.Op == OpRegister || claims.Op == OpDeregister) && claims.Tenant",
      "\treturn claims.Tenant",
      "TestTenantsDeregister_ScopedToTheOwnStack", 1),
+
+    # ------------------------------------------------------------- tenantkey
+    # Per-tenant signing keys: a tenant op verifies against
+    # HMAC-SHA256(master, "sc-tenant-key/v1:" + tenant), never the master
+    # unless acceptLegacyTenantKey is on. The golden vector pins api/ and
+    # service/ to the same derivation.
+    ("tenantkey", 'api derivation label changed', 'api/tenant_key.go', '.',
+     'const TenantKeyLabel = "sc-tenant-key/v1:"',
+     'const TenantKeyLabel = "sc-tenant-key/v2:"',
+     '^(TestTenantSigningKey_GoldenVector)$', 1),
+
+    ("tenantkey", 'service derivation ignores the tenant', 'service/internal/api/tenant_key.go', './internal/api/',
+     'm.Write([]byte(tenantKeyLabel + tenant))',
+     'm.Write([]byte(tenantKeyLabel))',
+     '^(TestTenantSigningKey_GoldenVector|TestTenantToken_OtherTenantsKeyRejected)$', 1),
+
+    ("tenantkey", 'service derivation label changed', 'service/internal/api/tenant_key.go', './cmd/notifier/',
+     'const tenantKeyLabel = "sc-tenant-key/v1:"',
+     'const tenantKeyLabel = "sc-tenant-key/v2:"',
+     '^(TestTenantKey_Wire)$', 1),
+
+    ("tenantkey", 'tenant op verified with the master key', 'service/internal/api/signing_keys.go', './internal/api/',
+     'return tenantSigningKey(k.Tenant, c.Tenant), nil',
+     'return k.Tenant, nil',
+     '^(TestTenantToken_DerivedKeyAccepted|TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
+
+    ("tenantkey", 'legacy fallback ignores the flag', 'service/internal/api/signing_keys.go', './internal/api/',
+     'if !k.AcceptLegacyTenant || !errors.Is',
+     'if !errors.Is',
+     '^(TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
+
+    ("tenantkey", 'missing tenant claim not rejected', 'service/internal/api/signing_keys.go', './internal/api/',
+     'if c.Tenant == "" {',
+     'if false {',
+     '^(TestTenantToken_MissingTenantRejected)$', 1),
+
+    ("tenantkey", 'main ignores SERVICE_ACCEPT_LEGACY_TENANT_KEY', 'service/cmd/notifier/main.go', './cmd/notifier/',
+     'api.ParseAcceptLegacyTenantKey(os.Getenv("SERVICE_ACCEPT_LEGACY_TENANT_KEY"))',
+     'api.ParseAcceptLegacyTenantKey("")',
+     '^(TestTenantKey_Wire)$', 1),
+
+    ("tenantkey", 'event token refresh signs with the master', 'service/internal/api/event_token.go', './internal/api/',
+     'MintEventToken(tenantSigningKey(p.SigningKey, c.Tenant), c.Tenant',
+     'MintEventToken(p.SigningKey, c.Tenant',
+     '^(TestEventTokenRefresh_SignsWithTenantKey)$', 1),
 ]
 
 TEST_FILE_PREFIXES = (

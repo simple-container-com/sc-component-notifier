@@ -316,13 +316,14 @@ func TestEventsIngest_PublisherEventTimeIsPreserved(t *testing.T) {
 // A token with no tenant claim cannot have its source filled in, and an
 // event with an empty source is unattributable. 403, not a blank
 // source — the latter would show up in Telegram as a message from
-// nowhere.
+// nowhere. The auth middleware already refuses it: a tenant op's key is
+// derived from the tenant claim, so there is no key to verify against.
 func TestEventsIngest_RejectsTokenWithoutTenant(t *testing.T) {
 	RegisterTestingT(t)
 	f := newIngestFixture(t, nil, oneChannel())
 
 	rr := f.post(t, "event", "", validEvent())
-	Expect(rr.Code).To(Equal(http.StatusForbidden))
+	Expect(rr.Code).To(Equal(http.StatusUnauthorized))
 	Expect(f.deliveries(t)).To(BeEmpty())
 }
 
