@@ -58,10 +58,10 @@ type NotifierConfig struct {
 	OperatorSigningKey string `json:"operatorSigningKey,omitempty" yaml:"operatorSigningKey,omitempty"`
 
 	// AcceptLegacyTenantKey, true unless set to false, also accepts tenant
-	// tokens signed with the master SigningKey instead of the tenant's
-	// derived key, logging a warning naming the tenant. A transition switch:
-	// set it false once every consumer's scope holds its derived key. To be
-	// removed in a later release. Provision-only.
+	// tokens signed with the master SigningKey instead of the consumer
+	// project's derived key, logging a warning naming the tenant. A transition
+	// switch: set it false once every consumer project's scope holds its
+	// derived key. To be removed in a later release. Provision-only.
 	AcceptLegacyTenantKey *bool `json:"acceptLegacyTenantKey,omitempty" yaml:"acceptLegacyTenantKey,omitempty"`
 
 	// Env is an optional map of plain env vars to inject into the

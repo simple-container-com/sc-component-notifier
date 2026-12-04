@@ -32,6 +32,10 @@ type Record struct {
 	// DeregisteredAt is when the publisher's own destroy, or an operator,
 	// retired the tenant. Cleared when it registers or publishes again.
 	DeregisteredAt *time.Time `json:"deregisteredAt,omitempty"`
+	// Project is the SC project this tenant is bound to: the project claim
+	// of its first tenant op signed with a project key. Set only by the
+	// service, kept across soft delete, cleared by an operator deregister.
+	Project string `json:"project,omitempty"`
 }
 
 // Resource describes one sibling resource the publisher has (DB, S3, …).

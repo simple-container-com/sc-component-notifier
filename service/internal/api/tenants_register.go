@@ -49,6 +49,18 @@ func TenantsRegister(store tenant.Store) http.HandlerFunc {
 			http.Error(w, "forbidden: JWT tenant does not match body stackName", http.StatusForbidden)
 			return
 		}
+		existing, _, err := store.Get(r.Context(), record.StackName)
+		if err != nil {
+			http.Error(w, "lookup failed", http.StatusInternalServerError)
+			return
+		}
+		if !tenantProjectAllowed(w, claims, existing.Project) {
+			return
+		}
+		record.Project = existing.Project
+		if record.Project == "" {
+			record.Project = claims.bindProject()
+		}
 
 		record.SoftDeleted = false
 		record.DeregisteredAt = nil

@@ -67,6 +67,21 @@ func EventsIngest(store events.Store, router *events.Router, routes RouteSource,
 			return
 		}
 
+		// The tenant row is read before anything is accepted, so a token
+		// from a project the tenant is not bound to is refused here. A
+		// failed read fails a project-key token closed, because the binding
+		// cannot be checked; a legacy token is not held to the binding, so
+		// for it the read stays bookkeeping only.
+		row := lookupTenant(r.Context(), tenants, ev.Source)
+		if row.err != nil && !claims.legacy {
+			slog.Error("tenant lookup failed; binding unchecked", "stackName", ev.Source, "err", row.err)
+			http.Error(w, "tenant lookup failed", http.StatusInternalServerError)
+			return
+		}
+		if !tenantProjectAllowed(w, claims, row.rec.Project) {
+			return
+		}
+
 		// Each of these is a 400, not a default. An event with no id has
 		// no idempotency key, so a retried publisher would duplicate the
 		// alert; an event with no title renders as a blank Telegram
@@ -137,7 +152,7 @@ func EventsIngest(store events.Store, router *events.Router, routes RouteSource,
 		// recorded in the tenant list can still be delivering the alert
 		// that matters, and losing the alert to fix the list is the wrong
 		// trade. Errors warn.
-		ensureTenant(r.Context(), tenants, ev.Source, receipt)
+		ensureTenant(r.Context(), tenants, ev.Source, row, claims.bindProject(), receipt)
 
 		rules, err := routes.Routes(r.Context())
 		if err != nil {
@@ -191,14 +206,17 @@ func EventsIngest(store events.Store, router *events.Router, routes RouteSource,
 // sending, but invisible in the operator's list — is worse than a row
 // that came back.
 //
+// row is the tenant as read before the ingest. A non-empty project binds a
+// tenant that has none yet.
+//
 // Every failure path here warns and returns. Nothing in this function may
 // affect the response.
-func ensureTenant(ctx context.Context, store tenant.Store, stackName string, at time.Time) {
+func ensureTenant(ctx context.Context, store tenant.Store, stackName string, row tenantRow, project string, at time.Time) {
 	if store == nil || stackName == "" {
 		return
 	}
 
-	existing, found, err := store.Get(ctx, stackName)
+	existing, found, err := row.rec, row.found, row.err
 	if err != nil {
 		slog.Warn("tenant lookup failed; event unaffected", "stackName", stackName, "err", err)
 		return
@@ -215,10 +233,29 @@ func ensureTenant(ctx context.Context, store tenant.Store, stackName string, at 
 		slog.Info("tenant revived: soft-deleted but publishing", "stackName", stackName)
 	}
 	record.LastSeenAt = at
+	if record.Project == "" {
+		record.Project = project
+	}
 
 	if err := store.Upsert(ctx, record); err != nil {
 		slog.Warn("tenant upsert failed; event unaffected", "stackName", stackName, "err", err)
 	}
+}
+
+// tenantRow is one tenant lookup: the record, whether it exists, and the
+// read error.
+type tenantRow struct {
+	rec   tenant.Record
+	found bool
+	err   error
+}
+
+func lookupTenant(ctx context.Context, store tenant.Store, stackName string) tenantRow {
+	if store == nil {
+		return tenantRow{}
+	}
+	rec, found, err := store.Get(ctx, stackName)
+	return tenantRow{rec: rec, found: found, err: err}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

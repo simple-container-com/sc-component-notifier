@@ -480,7 +480,7 @@ MUTATIONS = [
     # invisible in the operator's tenant list forever, while delivering
     # alerts perfectly — so nothing anywhere reports the fault.
     ("ingest", "tenant never created from its first event", INGEST, API_PKG,
-     "\t\tensureTenant(r.Context(), tenants, ev.Source, receipt)",
+     "\t\tensureTenant(r.Context(), tenants, ev.Source, row, claims.bindProject(), receipt)",
      "\t\t_ = ensureTenant",
      "TestEventsIngest_FirstEventRegistersTheTenant", 1),
 
@@ -813,8 +813,8 @@ MUTATIONS = [
     # claim names, and a channel's `sources:` allowlist stops meaning what
     # it says. Invisible to a single-publisher smoke.
     ("plugin", "every consumer's token carries the same tenant", PLG_COMPUTE, PLUGIN_PKG,
-     "\teventToken, err := mintEventJWT(signingKey, stackName, eventTTL)",
-     "\teventToken, err := mintEventJWT(signingKey, resName, eventTTL)",
+     "\teventToken, err := mintEventJWT(signingKey, stackName, p.cfg.Project, eventTTL)",
+     "\teventToken, err := mintEventJWT(signingKey, resName, p.cfg.Project, eventTTL)",
      "TestTokensAreScopedPerConsumer", 1),
 
     # Restores the pre-2026-11-23 behaviour. It is a cold-start deadlock
@@ -1054,33 +1054,47 @@ MUTATIONS = [
      "TestTenantsDeregister_ScopedToTheOwnStack", 1),
 
     # ------------------------------------------------------------- tenantkey
-    # Per-tenant signing keys: a tenant op verifies against
-    # HMAC-SHA256(master, "sc-tenant-key/v1:" + tenant), never the master
+    # Per-project signing keys: a tenant op (register, deregister, event)
+    # carries tenant and project claims and verifies against
+    # HMAC-SHA256(master, "sc-project-key/v1:" + project), never the master
     # unless acceptLegacyTenantKey is on. The golden vector pins api/ and
-    # service/ to the same derivation.
-    ("tenantkey", 'api derivation label changed', 'api/tenant_key.go', '.',
-     'const TenantKeyLabel = "sc-tenant-key/v1:"',
-     'const TenantKeyLabel = "sc-tenant-key/v2:"',
-     '^(TestTenantSigningKey_GoldenVector)$', 1),
+    # service/ to the same derivation. A tenant is bound to the project of its
+    # first project-key op (register, deregister or lazy registration on an
+    # event); another project's valid token is a 403, legacy tokens never bind,
+    # and an operator deregister unbinds.
+    ("tenantkey", 'api derivation label changed', 'api/project_key.go', '.',
+     'const ProjectKeyLabel = "sc-project-key/v1:"',
+     'const ProjectKeyLabel = "sc-project-key/v2:"',
+     '^(TestProjectSigningKey_GoldenVector)$', 1),
 
-    ("tenantkey", 'service derivation ignores the tenant', 'service/internal/api/tenant_key.go', './internal/api/',
-     'm.Write([]byte(tenantKeyLabel + tenant))',
-     'm.Write([]byte(tenantKeyLabel))',
-     '^(TestTenantSigningKey_GoldenVector|TestTenantToken_OtherTenantsKeyRejected)$', 1),
+    ("tenantkey", 'service derivation ignores the project', 'service/internal/api/project_key.go', './internal/api/',
+     'm.Write([]byte(projectKeyLabel + project))',
+     'm.Write([]byte(projectKeyLabel))',
+     '^(TestProjectSigningKey_GoldenVector|TestTenantToken_OtherProjectsKeyRejected)$', 1),
 
-    ("tenantkey", 'service derivation label changed', 'service/internal/api/tenant_key.go', './cmd/notifier/',
-     'const tenantKeyLabel = "sc-tenant-key/v1:"',
-     'const tenantKeyLabel = "sc-tenant-key/v2:"',
-     '^(TestTenantKey_Wire)$', 1),
+    ("tenantkey", 'service derivation label changed', 'service/internal/api/project_key.go', './cmd/notifier/',
+     'const projectKeyLabel = "sc-project-key/v1:"',
+     'const projectKeyLabel = "sc-project-key/v2:"',
+     '^(TestProjectKey_Wire)$', 1),
 
     ("tenantkey", 'tenant op verified with the master key', 'service/internal/api/signing_keys.go', './internal/api/',
-     'return tenantSigningKey(k.Tenant, c.Tenant), nil',
+     'return projectSigningKey(k.Tenant, c.Project), nil',
      'return k.Tenant, nil',
-     '^(TestTenantToken_DerivedKeyAccepted|TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
+     '^(TestTenantToken_ProjectKeyAccepted|TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
+
+    ("tenantkey", 'tenant op key derived from the tenant claim', 'service/internal/api/signing_keys.go', './internal/api/',
+     'return projectSigningKey(k.Tenant, c.Project), nil',
+     'return projectSigningKey(k.Tenant, c.Tenant), nil',
+     '^(TestTenantToken_ProjectKeyAccepted)$', 1),
 
     ("tenantkey", 'legacy fallback ignores the flag', 'service/internal/api/signing_keys.go', './internal/api/',
-     'if !k.AcceptLegacyTenant || !errors.Is',
-     'if !errors.Is',
+     'if !k.AcceptLegacyTenant || !tenantOps[claims.Op] ||',
+     'if !tenantOps[claims.Op] ||',
+     '^(TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
+
+    ("tenantkey", 'legacy fallback refuses project-less tokens', 'service/internal/api/signing_keys.go', './internal/api/',
+     'errors.Is(err, jwt.ErrTokenSignatureInvalid) || errors.Is(err, errNoProject)',
+     'errors.Is(err, jwt.ErrTokenSignatureInvalid)',
      '^(TestTenantToken_MasterSignedOnlyWithLegacyFlag)$', 1),
 
     ("tenantkey", 'missing tenant claim not rejected', 'service/internal/api/signing_keys.go', './internal/api/',
@@ -1088,15 +1102,135 @@ MUTATIONS = [
      'if false {',
      '^(TestTenantToken_MissingTenantRejected)$', 1),
 
+    ("tenantkey", 'missing project claim not rejected', 'service/internal/api/signing_keys.go', './internal/api/',
+     'if c.Project == "" {',
+     'if false {',
+     '^(TestTenantToken_MissingProjectRejected)$', 1),
+
+    ("tenantkey", 'binding not enforced', 'service/internal/api/tenant_binding.go', './internal/api/',
+     'if c.legacy || bound == "" || bound == c.Project {',
+     'if true {',
+     '^(TestBinding_OtherProjectRejected|TestBinding_SoftDeleteKeepsBinding)$', 1),
+
+    ("tenantkey", 'legacy token held to the binding', 'service/internal/api/tenant_binding.go', './internal/api/',
+     'if c.legacy || bound == "" || bound == c.Project {',
+     'if bound == "" || bound == c.Project {',
+     '^(TestBinding_LegacyDoesNotBind)$', 1),
+
+    ("tenantkey", 'legacy token binds', 'service/internal/api/tenant_binding.go', './internal/api/',
+     '\tif c.legacy {\n\t\treturn ""',
+     '\tif false {\n\t\treturn ""',
+     '^(TestBinding_LegacyDoesNotBind)$', 1),
+
     ("tenantkey", 'main ignores SERVICE_ACCEPT_LEGACY_TENANT_KEY', 'service/cmd/notifier/main.go', './cmd/notifier/',
      'api.ParseAcceptLegacyTenantKey(os.Getenv("SERVICE_ACCEPT_LEGACY_TENANT_KEY"))',
      'api.ParseAcceptLegacyTenantKey("")',
-     '^(TestTenantKey_Wire)$', 1),
+     '^(TestProjectKey_Wire)$', 1),
 
     ("tenantkey", 'event token refresh signs with the master', 'service/internal/api/event_token.go', './internal/api/',
-     'MintEventToken(tenantSigningKey(p.SigningKey, c.Tenant), c.Tenant',
-     'MintEventToken(p.SigningKey, c.Tenant',
-     '^(TestEventTokenRefresh_SignsWithTenantKey)$', 1),
+     'key := projectSigningKey(p.SigningKey, c.Project)',
+     'key := p.SigningKey',
+     '^(TestEventTokenRefresh_SignsWithProjectKey)$', 1),
+
+    ("tenantkey", 'event token refresh upgrades a legacy token', 'service/internal/api/event_token.go', './internal/api/',
+     'if c.legacy {\n\t\t\tkey = p.SigningKey',
+     'if false {\n\t\t\tkey = p.SigningKey',
+     '^(TestEventTokenRefresh_LegacyStaysLegacy)$', 1),
+
+    ("tenantkey", 'event token refresh drops the project', 'service/internal/api/event_token.go', './internal/api/',
+     'MintEventToken(key, c.Tenant, c.Project, p.ttl(), p.now())',
+     'MintEventToken(key, c.Tenant, "", p.ttl(), p.now())',
+     '^(TestEventTokenRefresh_SignsWithProjectKey)$', 1),
+
+    ("tenantkey", 'minted event token omits the project', 'service/internal/api/event_token.go', './internal/api/',
+     'claims["project"] = project',
+     '_ = project',
+     '^(TestEventTokenRefresh_SignsWithProjectKey)$', 1),
+
+    ("tenantkey", 'register skips the binding check', 'service/internal/api/tenants_register.go', './internal/api/',
+     '\t\tif !tenantProjectAllowed(w, claims, existing.Project) {\n\t\t\treturn\n\t\t}\n',
+     '',
+     '^(TestBinding_OtherProjectRejected)$', 1),
+
+    ("tenantkey", 'register does not bind', 'service/internal/api/tenants_register.go', './internal/api/',
+     'record.Project = claims.bindProject()',
+     'record.Project = ""',
+     '^(TestBinding_FirstRegisterBinds)$', 1),
+
+    ("tenantkey", 'register keeps the body project', 'service/internal/api/tenants_register.go', './internal/api/',
+     'record.Project = existing.Project',
+     '_ = existing.Project',
+     '^(TestBinding_FirstRegisterBinds)$', 1),
+
+    ("tenantkey", 'deregister skips the binding check', 'service/internal/api/tenants_deregister.go', './internal/api/',
+     '\t\t\tif !tenantProjectAllowed(w, claims, rec.Project) {\n\t\t\t\treturn\n\t\t\t}\n',
+     '',
+     '^(TestBinding_OtherProjectRejected)$', 1),
+
+    ("tenantkey", 'deregister does not bind', 'service/internal/api/tenants_deregister.go', './internal/api/',
+     'rec.Project = claims.bindProject()',
+     'rec.Project = ""',
+     '^(TestBinding_FirstDeregisterBinds)$', 1),
+
+    ("tenantkey", 'operator deregister keeps the binding', 'service/internal/api/tenants_deregister.go', './internal/api/',
+     '\t\t\trec.Project = ""\n\t\t} else {',
+     '\t\t} else {',
+     '^(TestBinding_OperatorDeregisterUnbinds)$', 1),
+
+    ("tenantkey", 'ingest skips the binding check', INGEST, API_PKG,
+     '\t\tif !tenantProjectAllowed(w, claims, row.rec.Project) {\n\t\t\treturn\n\t\t}\n',
+     '',
+     '^(TestBinding_OtherProjectRejected)$', 1),
+
+    ("tenantkey", 'ingest binding lookup fails open', INGEST, API_PKG,
+     'if row.err != nil && !claims.legacy {',
+     'if false {',
+     '^(TestBinding_EventLookupFailureFailsClosed)$', 1),
+
+    ("tenantkey", 'ingest lookup failure fails legacy events', INGEST, API_PKG,
+     'if row.err != nil && !claims.legacy {',
+     'if row.err != nil {',
+     '^(TestBinding_EventLookupFailureFailsClosed|TestEventsIngest_TenantStoreFailureDoesNotFailTheEvent)$', 1),
+
+    ("tenantkey", 'lazy registration does not bind', INGEST, API_PKG,
+     '\t\trecord.Project = project\n',
+     '\t\t_ = project\n',
+     '^(TestBinding_FirstEventBinds)$', 1),
+
+    ("tenantkey", 'lazy registration binds a legacy token', INGEST, API_PKG,
+     'ensureTenant(r.Context(), tenants, ev.Source, row, claims.bindProject(), receipt)',
+     'ensureTenant(r.Context(), tenants, ev.Source, row, claims.Project, receipt)',
+     '^(TestBinding_LegacyDoesNotBind)$', 1),
+
+    ("tenantkey", 'plugin tokens drop the project claim', PLG_COMPUTE, PLUGIN_PKG,
+     'claims["project"] = project',
+     '_ = project',
+     '^(TestMintRegisterJWT|TestMintEventJWTIsBoundedAndScoped)$', 1),
+
+    ("tenantkey", 'plugin mints an empty project claim', PLG_COMPUTE, PLUGIN_PKG,
+     'if project != "" {\n\t\tclaims["project"]',
+     'if true {\n\t\tclaims["project"]',
+     '^(TestMintTokensOmitAnEmptyProject|TestPreDestroy_NoProjectNameOmitsProjectClaim)$', 1),
+
+    ("tenantkey", 'event token ignores the project', PLG_COMPUTE, PLUGIN_PKG,
+     'mintEventJWT(signingKey, stackName, p.cfg.Project, eventTTL)',
+     'mintEventJWT(signingKey, stackName, "", eventTTL)',
+     '^(TestProcessMintsTheProjectClaim)$', 1),
+
+    ("tenantkey", 'register token ignores the project', PLG_COMPUTE, PLUGIN_PKG,
+     'mintRegisterJWT(signingKey, stackName, p.cfg.Project, registerJWTTTL)',
+     'mintRegisterJWT(signingKey, stackName, "", registerJWTTTL)',
+     '^(TestProcessMintsTheProjectClaim)$', 1),
+
+    ("tenantkey", 'compute ignores the header project', PLG_MAIN, PLG_CMD_PKG,
+     'Project:  req.GetHeader().GetProjectName(),',
+     'Project:  "",',
+     '^(TestProcessorConfig_ProjectFromHeader)$', 1),
+
+    ("tenantkey", 'deregister ignores the header project', 'plugin/internal/deregister.go', PLUGIN_PKG,
+     'deregisterOne(ctx, stack, req.GetHeader().GetProjectName(), u, raw)',
+     'deregisterOne(ctx, stack, "", u, raw)',
+     '^(TestPreDestroy_DeregistersConsumerWithTokenForThatStackOnly)$', 1),
 ]
 
 TEST_FILE_PREFIXES = (
@@ -1107,6 +1241,8 @@ TEST_FILE_PREFIXES = (
     "compute_wiring_test.go:", "schema_test.go:", "migration_auth_test.go:",
     "session_test.go:", "version_wire_test.go:", "event_token_test.go:",
     "channels_split_test.go:", "tenants_deregister_test.go:", "preprovision_test.go:",
+    "project_key_test.go:", "tenant_binding_test.go:", "project_key_wire_test.go:",
+    "event_token_project_key_test.go:", "deregister_test.go:", "provision_only_test.go:",
 )
 COMPILE_MARKERS = ("build failed", "undefined:", "declared and not used", "cannot use")
 
