@@ -53,6 +53,9 @@ type Store interface {
 	// SPA-created, sorted by name.
 	ListChannels(ctx context.Context) ([]*ChannelRecord, error)
 
+	VisitChannels(ctx context.Context, visit func(id string, record *ChannelRecord, err error)) error
+	ReplaceChannelCredential(ctx context.Context, name string, previous, next []byte) (bool, error)
+
 	// DeleteChannel removes an SPA-created channel. Deleting a managed
 	// one is refused at the handler, not here.
 	DeleteChannel(ctx context.Context, name string) error

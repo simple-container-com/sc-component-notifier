@@ -51,6 +51,14 @@ type NotifierConfig struct {
 	// Required.
 	SigningKey string `json:"signingKey" yaml:"signingKey"`
 
+	// EncryptionKey is a provision-only ${secret:...} reference to a
+	// separate 32+-byte key for stored channel credentials.
+	EncryptionKey string `json:"encryptionKey,omitempty" yaml:"encryptionKey,omitempty"`
+
+	// PreviousEncryptionKeys holds provision-only secret references for
+	// decrypting credentials during an encryption key rotation.
+	PreviousEncryptionKeys []string `json:"previousEncryptionKeys,omitempty" yaml:"previousEncryptionKeys,omitempty"`
+
 	// OperatorSigningKey is an optional `${secret:...}` reference to a
 	// 32+-byte HS256 key, different from SigningKey. When set, the service
 	// accepts privileged tokens (operator sessions, scheduler) only when signed with it, so a

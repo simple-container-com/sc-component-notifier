@@ -4,14 +4,51 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/simple-container-com/api/pkg/api/logger"
+	pApi "github.com/simple-container-com/api/pkg/clouds/pulumi/api"
 	scPlugin "github.com/simple-container-com/api/pkg/plugin"
 
 	notifier "github.com/simple-container-com/sc-component-notifier/plugin/internal"
 )
+
+func TestEncryptionKeysReachOnlySecretEnv(t *testing.T) {
+	allowed, secretEnv := notifierSchema(t)
+	const previousEnv = "SERVICE_PREVIOUS_ENCRYPTION_KEYS"
+	if !allowed["encryptionKey"] || !allowed["previousEncryptionKeys"] ||
+		secretEnv["encryptionKey"] != "SERVICE_ENCRYPTION_KEY" {
+		t.Fatal("encryption key fields must be writable and the current key must bind as a secret")
+	}
+	previous := []string{"first-old-key-with-at-least-32-bytes", "second-old-key-with-at-least-32-bytes"}
+	raw := map[string]any{"encryptionKey": "current-key-with-at-least-32-bytes", "previousEncryptionKeys": previous}
+	tpl, _, err := preProvisionTpl(raw, "my-notifier", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := pApi.InterpolateDefaults(decodeDefaults(t), pApi.DefaultsContext{Name: "my-notifier"})
+	collector := pApi.NewComputeContextCollector(context.Background(), logger.New(), "infra", "staging")
+	collector.AddResourceTplExtension("my-notifier", tpl)
+	if err := collector.ResolvePlaceholders(&defaults); err != nil {
+		t.Fatal(err)
+	}
+	secrets := defaults["secrets"].(map[string]any)
+	encoded, ok := secrets[previousEnv].(string)
+	var got []string
+	if !ok || json.Unmarshal([]byte(encoded), &got) != nil || !slices.Equal(got, previous) {
+		t.Fatal("previous key list did not reach service secret env")
+	}
+	env := defaults["env"].(map[string]any)
+	for _, name := range []string{"SERVICE_ENCRYPTION_KEY", previousEnv} {
+		if _, leaked := env[name]; leaked {
+			t.Fatal("an encryption key was sent as plain env")
+		}
+	}
+}
 
 func TestPreProvisionTpl_ForwardsAndValidatesEventTokenTTL(t *testing.T) {
 	tpl, _, err := preProvisionTpl(map[string]any{"eventTokenTTL": "720h"}, "my-notifier", "staging")

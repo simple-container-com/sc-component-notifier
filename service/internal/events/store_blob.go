@@ -251,21 +251,61 @@ func (b *BlobStore) GetChannel(ctx context.Context, name string) (*ChannelRecord
 }
 
 func (b *BlobStore) ListChannels(ctx context.Context) ([]*ChannelRecord, error) {
-	objs, err := b.st.List(ctx, b.key(prefixChannels))
-	if err != nil {
-		return nil, fmt.Errorf("list channels: %w", err)
-	}
-	out := make([]*ChannelRecord, 0, len(objs))
-	for _, o := range objs {
-		var c ChannelRecord
-		found, err := b.getJSON(ctx, o.Path, &c)
-		if err != nil || !found {
-			continue
+	out := make([]*ChannelRecord, 0)
+	err := b.VisitChannels(ctx, func(_ string, c *ChannelRecord, err error) {
+		if err == nil {
+			out = append(out, c)
 		}
-		out = append(out, &c)
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+func (b *BlobStore) VisitChannels(ctx context.Context, visit func(id string, record *ChannelRecord, err error)) error {
+	objs, err := b.st.List(ctx, b.key(prefixChannels))
+	if err != nil {
+		return fmt.Errorf("list channels: %w", err)
+	}
+	for _, o := range objs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var c ChannelRecord
+		found, err := b.getJSON(ctx, o.Path, &c)
+		if err != nil || found {
+			visit(o.Path, &c, err)
+		}
+	}
+	return nil
+}
+
+func (b *BlobStore) ReplaceChannelCredential(ctx context.Context, name string, previous, next []byte) (bool, error) {
+	updater, ok := b.st.(storage.ObjectUpdater)
+	if !ok {
+		return false, errors.New("channel credential updates are unavailable")
+	}
+	return updater.UpdateObject(ctx, b.channelKey(name), func(body []byte) ([]byte, error) {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return nil, err
+		}
+		credential, ok := fields["credential"]
+		if !ok {
+			return nil, nil
+		}
+		var current []byte
+		if err := json.Unmarshal(credential, &current); err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(current, previous) {
+			return nil, nil
+		}
+		fields["credential"], _ = json.Marshal(next)
+		return json.Marshal(fields)
+	})
 }
 
 func (b *BlobStore) DeleteChannel(ctx context.Context, name string) error {
