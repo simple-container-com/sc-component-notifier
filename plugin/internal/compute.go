@@ -77,6 +77,10 @@ type ProcessorConfig struct {
 	// Project is RequestHeader.project_name, carried as the project claim
 	// of every tenant token. Empty against an older SC core.
 	Project string
+
+	// ResolveSecret looks up the per-project tenant key. Nil against an
+	// older SC core.
+	ResolveSecret ResolveSecretFunc
 }
 
 // Processor is the ComputeProcessor for a `uses: [my-notifier]` consumer.
@@ -131,9 +135,13 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 		}
 		serviceURL = parentURL
 	}
-	signingKey, err := p.readSigningKey(input)
-	if err != nil {
-		return nil, errors.Wrapf(err, "component %q unable to resolve signingKey", resName)
+	signingKey, keyErr := p.readSigningKey(input)
+	signingKey, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)
+	if keyErr != nil && !perProject {
+		return nil, errors.Wrapf(keyErr, "component %q unable to resolve signingKey", resName)
+	}
+	if perProject && p.cfg.Progress != nil {
+		p.cfg.Progress.Info("compute-process", fmt.Sprintf("signing tenant tokens with the project key %q", ProjectKeyRef(resName, p.cfg.Project)))
 	}
 
 	registerToken, err := mintRegisterJWT(signingKey, stackName, p.cfg.Project, registerJWTTTL)
