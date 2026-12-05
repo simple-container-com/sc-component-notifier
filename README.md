@@ -242,9 +242,7 @@ resolves the ARN at startup via `secret_resolver.go`.
 
 **Delete the line again when the cutover is done.** The route is
 registered only while the value is non-empty, so removing it and
-re-provisioning is how the migration surface goes away — there is no
-second switch. That is also why `migrationToken` is the one credential
-in this component's config whose *absence* is the intended steady state.
+re-provisioning disables the migration endpoint.
 
 Two guards keep the wire honest, both of which exist because the
 failure mode is silent rather than loud:
@@ -274,6 +272,7 @@ my-notifier:
       hostname: notify.example.com
     storage: notifier-data              # name of another SC resource
     signingKey:       "${secret:notifier-signing-key}"
+    encryptionKey:    "${secret:notifier-encryption-key}"
     operatorPassword: "${secret:notifier-operator-password}"
     schedulerToken:   "${secret:notifier-scheduler-token}"
     channels:
@@ -345,6 +344,43 @@ Migrating an existing deployment:
    Existing operator sessions end, so log in again. Privileged tokens that anyone
    minted earlier with `signingKey` stop working at the same moment.
 
+## Stored channel encryption
+
+`encryptionKey` is an optional `${secret:...}` reference to a separate random
+key of at least 32 bytes. Simple Container provisions it as
+`SERVICE_ENCRYPTION_KEY` for the notifier service only. If omitted, the
+notifier continues reading and writing the original format with `signingKey`.
+
+1. Add `encryptionKey` and provision the parent stack with the existing
+   `signingKey`. Startup re-encrypts stored channel credentials individually.
+2. Check the active deployment's `credential re-encryption` startup summary
+   for `legacy_remaining=0`, `pending=0`, and `unreadable_records=0`.
+   Keep the existing `signingKey` until the migration completes. A startup
+   ERROR with a nonzero `legacy_unreadable` means legacy credentials could
+   not be decrypted. If the signing key was rotated early, restore the
+   original key and provision again to finish the migration.
+3. Rotate `signingKey` and provision again. Reissue or redeploy consumers with
+   tokens derived from the new signing key, including per-project keys.
+   If operator and scheduler tokens use `signingKey`, reissue those too.
+
+To rotate `encryptionKey`, keep the prior secret under its own name and
+provision the new key with the prior key in `previousEncryptionKeys`:
+
+```yaml
+    encryptionKey: "${secret:notifier-encryption-key-new}"
+    previousEncryptionKeys:
+      - "${secret:notifier-encryption-key-old}"
+```
+
+The list is provision-only and reaches the service as a secret JSON array.
+Once the startup summary reports `pending=0` and `unreadable_records=0`,
+and all replicas are running with the new key, remove the previous key from
+the config and provision again.
+
+Do not remove `encryptionKey` once credentials have been re-encrypted: without
+it the service reads only the original format, so every re-encrypted
+credential becomes unreadable. To move off a key, rotate it as above.
+
 ## Per-project signing keys
 
 Tenant tokens (`register`, `deregister`, `event`) carry two claims, `tenant` (the consumer stack name) and `project`
@@ -359,7 +395,7 @@ The key is per project, not per stack, because an SC secrets scope serves a whol
 (for example both `app` and `app-worker`) and resolves secrets by name only, so one scope
 cannot hold a different value per stack. The service reads the `project` claim before
 verification only to pick the key. A tenant token without a `tenant` or `project` claim gets
-401. Operator and scheduler tokens are unchanged, and the master `signingKey` is still the KEK that seals channel credentials.
+401. Operator and scheduler tokens have separate verification rules described above.
 
 The parent operator keeps the master `signingKey` in the parent's scope and seals one
 derived key per consumer project into that project's scope under its own name,

@@ -25,9 +25,7 @@ import (
 // `localStorage.notifierToken`, while `NOTIFIER_OPERATOR_PASSWORD` was
 // resolved at boot and then read by nothing. An operator opening
 // notify.simple-forge.com saw "Error fetching tenants: 401" and a hint
-// telling them to hold the service's signing key in their browser —
-// which is both unusable and the wrong secret to hand out: that key is
-// also the KEK sealing every tenant's channel credentials.
+// telling them to hold the service's signing key in their browser.
 type SessionConfig struct {
 	// SigningKey signs session JWTs. The same key the plugin uses to
 	// mint register/event/scheduler tokens, so it must be the RESOLVED

@@ -37,6 +37,7 @@ type FSStore struct {
 	root        string
 	presignHmac []byte
 	mu          sync.Mutex
+	writeMu     sync.Mutex
 	// activeTokens carries live presign tokens so an operator restart
 	// doesn't immediately invalidate a page the user just loaded.
 	// Expired tokens are swept at serve time.
@@ -122,6 +123,12 @@ func (s *FSStore) resolveKey(key string) (string, error) {
 // leaves the temp file (prefix ".tmp-"); a periodic sweep is a
 // slice-1e.4-follow-up.
 func (s *FSStore) Put(_ context.Context, path string, body io.Reader) (int64, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.put(path, body)
+}
+
+func (s *FSStore) put(path string, body io.Reader) (int64, error) {
 	full, err := s.resolveKey(path)
 	if err != nil {
 		return 0, err
@@ -254,6 +261,8 @@ func (s *FSStore) listDir(dir string) ([]StoredObject, error) {
 // empty directories are left in place; a periodic sweep handles them
 // (slice 1e.4 follow-up).
 func (s *FSStore) Delete(_ context.Context, path string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	full, err := s.resolveKey(path)
 	if err != nil {
 		return err

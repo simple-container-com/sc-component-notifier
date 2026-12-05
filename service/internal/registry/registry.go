@@ -274,7 +274,7 @@ func (r *Registry) Channels(ctx context.Context) (map[string]channel.Channel, er
 		if !rec.Enabled {
 			continue
 		}
-		ch, err := r.build(rec)
+		ch, err := r.build(ctx, rec)
 		if err != nil {
 			r.log.Errorf("channel %q (%s) is configured but unusable: %v", rec.Name, rec.Type, err)
 			continue
@@ -285,8 +285,8 @@ func (r *Registry) Channels(ctx context.Context) (map[string]channel.Channel, er
 }
 
 // build turns one record into a channel, pairing it with its credential.
-func (r *Registry) build(rec *events.ChannelRecord) (channel.Channel, error) {
-	cred, err := r.credential(rec)
+func (r *Registry) build(ctx context.Context, rec *events.ChannelRecord) (channel.Channel, error) {
+	cred, err := r.credential(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +318,7 @@ func (r *Registry) build(rec *events.ChannelRecord) (channel.Channel, error) {
 }
 
 // credential returns the plaintext credential for a record.
-func (r *Registry) credential(rec *events.ChannelRecord) (string, error) {
+func (r *Registry) credential(ctx context.Context, rec *events.ChannelRecord) (string, error) {
 	if rec.Managed {
 		m, ok := r.managed[rec.Name]
 		if !ok {
@@ -335,7 +335,11 @@ func (r *Registry) credential(rec *events.ChannelRecord) (string, error) {
 	if r.sealer == nil {
 		return "", fmt.Errorf("a stored credential exists but this process has no encryption key to open it")
 	}
-	return r.sealer.Open(CredentialScope, rec.Credential)
+	plaintext, err := r.sealer.Open(CredentialScope, rec.Credential)
+	if err == nil && r.sealer.NeedsRotation(rec.Credential) {
+		r.reseal(ctx, rec, plaintext)
+	}
+	return plaintext, err
 }
 
 // Status is one channel's state for the SPA.
@@ -405,7 +409,7 @@ func (r *Registry) Statuses(ctx context.Context) ([]Status, error) {
 			st.HasCredential = ok && m.Credential != ""
 		}
 
-		ch, err := r.build(rec)
+		ch, err := r.build(ctx, rec)
 		switch {
 		case err != nil:
 			st.Reason = err.Error()

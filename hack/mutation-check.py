@@ -131,6 +131,7 @@ TG = "service/internal/channel/telegram/telegram.go"
 WH = "service/internal/channel/webhook/webhook.go"
 SEAL = "service/internal/crypto/seal.go"
 REG = "service/internal/registry/registry.go"
+REENCRYPT = "service/internal/registry/reencrypt.go"
 TENANT = "service/internal/tenant/store_blob.go"
 INGEST = "service/internal/api/events_ingest.go"
 TICK = "service/internal/api/scheduler_tick.go"
@@ -323,8 +324,8 @@ MUTATIONS = [
      "TestOpenPassesTheScopeAsAdditionalData", 1),
 
     ("crypto", "Seal drops the scope as additional data", SEAL, CRYPTO_PKG,
-     "return gcm.Seal(nonce, nonce, []byte(plaintext), []byte(scope)), nil",
-     "return gcm.Seal(nonce, nonce, []byte(plaintext), nil), nil",
+     "gcm.Seal(nonce, nonce, []byte(plaintext), []byte(scope))",
+     "gcm.Seal(nonce, nonce, []byte(plaintext), nil)",
      "TestSealPassesTheScopeAsAdditionalData", 1),
 
     # Reads zero bytes instead of the nonce, leaving it all-zeros — a
@@ -344,9 +345,63 @@ MUTATIONS = [
      "TestTruncatedCiphertextFails", 1),
 
     ("crypto", "decrypt error echoes the key", SEAL, CRYPTO_PKG,
-     'return "", fmt.Errorf("credential could not be decrypted (wrong key or tampered)")',
-     'return "", fmt.Errorf("credential could not be decrypted with key %q: %w", string(s.kek), err)',
+     'if err != nil {\n\t\treturn "", errDecrypt\n\t}',
+     'if err != nil {\n\t\treturn "", fmt.Errorf("credential could not be decrypted with key %q: %w", string(k), err)\n\t}',
      "TestOpenErrorDoesNotLeakTheReason", 1),
+
+    # ------------------------------------------------------------------- kek
+    ("kek", "legacy seal adds a key marker", SEAL, CRYPTO_PKG,
+     "var header []byte", "header := []byte(keyMarker)",
+     "^TestLegacyFormatGolden$", 1),
+
+    ("kek", "legacy values use the new encryption key to open", SEAL, REG_PKG,
+     "return s.legacy.open(scope, sealed)",
+     "return s.current.open(scope, sealed)",
+     "^TestReencryptLegacyCredential$", 1),
+
+    ("kek", "previous encryption keys are ignored", SEAL, REG_PKG,
+     "s.keys[id] = bytes.Clone(key)", "s.keys[id] = bytes.Clone(s.current)",
+     "^TestReencryptPreviousCredential$", 1),
+
+    ("kek", "wrong-key error leaks ciphertext", SEAL, CRYPTO_PKG,
+     'if !ok {\n\t\treturn "", errDecrypt\n\t}',
+     'if !ok {\n\t\treturn "", fmt.Errorf("unknown encryption key for %x", sealed)\n\t}',
+     "^TestRotatingSealerRejectsWrongKeysWithoutLeaks$", 1),
+
+    ("kek", "startup reseals current credentials again", REENCRYPT, REG_PKG,
+     "if !r.sealer.NeedsRotation(rec.Credential) {", "if !rec.HasCredential() {",
+     "^TestReencryptCredentialsIsIdempotent$", 1),
+
+    ("kek", "unreadable credentials are not logged by name", REENCRYPT, REG_PKG,
+     'r.log.Warnf("credential re-encryption skipped channel %q: could not decrypt credential", rec.Name)',
+     'r.log.Warnf("credential re-encryption could not decrypt credential")',
+     "^TestReencryptContinuesAfterUnreadableCredential$", 1),
+
+    ("kek", "an unreadable credential aborts the scan", REENCRYPT, REG_PKG,
+     "if !r.sealer.NeedsRotation(rec.Credential) {",
+     "if legacyUnreadable > 0 || !r.sealer.NeedsRotation(rec.Credential) {",
+     "^TestReencryptContinuesAfterUnreadableCredential$", 1),
+
+    ("kek", "legacy decryption failures never get ERROR severity", REENCRYPT, REG_PKG,
+     "case legacyUnreadable > 0 || unreadable > 0:", "case unreadable > 0:",
+     "^TestReencryptContinuesAfterUnreadableCredential$", 1),
+
+    ("kek", "reads never reseal credentials", REG, REG_PKG,
+     "err == nil && r.sealer.NeedsRotation(rec.Credential)", "err == nil && false",
+     "^TestChannelReadResealsCredential$", 1),
+
+    ("kek", "stale reseals overwrite new credentials", BLOB, REG_PKG,
+     "if !bytes.Equal(current, previous) {", "if false {",
+     "^TestReplaceChannelCredentialKeepsConcurrentChange$", 1),
+
+    ("kek", "previous keys never reach service secret env", PLG_MAIN, PLG_CMD_PKG,
+     '"SERVICE_PREVIOUS_ENCRYPTION_KEYS": "$$sc:${resource:${name}.previous-encryption-keys-json}"',
+     '"SERVICE_PREVIOUS_ENCRYPTION_KEYS": "[]"',
+     "^TestEncryptionKeysReachOnlySecretEnv$", 1),
+
+    ("kek", "encryption keys are visible to consumers", PLG_MAIN, PLG_CMD_PKG,
+     '\n\t"encryptionKey", "previousEncryptionKeys",\n}', '\n}',
+     "^TestSchema_ComponentProvisionOnlyFields$", 1),
 
     # -------------------------------------------------------------- registry
     ("registry", "managed credential written to the store", REG, REG_PKG,
@@ -1040,8 +1095,8 @@ MUTATIONS = [
     # eventTokenTTL must reach the service, or refreshed tokens silently
     # get the default lifetime.
     ("plugin", "eventTokenTTL not forwarded to the service", PLG_MAIN, PLG_CMD_PKG,
-     '\t\t"event-token-ttl":          eventTTL.String(),\n',
-     '\t\t"event-token-ttl":          fmt.Sprint(eventTTL > 0 && false),\n',
+     '"event-token-ttl":               eventTTL.String(),',
+     '"event-token-ttl":               fmt.Sprint(eventTTL > 0 && false),',
      "TestPreProvisionTpl_ForwardsAndValidatesEventTokenTTL", 1),
 
     # ------------------------------------------------------- deregistration
@@ -1261,6 +1316,7 @@ TEST_FILE_PREFIXES = (
     "channels_split_test.go:", "tenants_deregister_test.go:", "preprovision_test.go:",
     "project_key_test.go:", "tenant_binding_test.go:", "project_key_wire_test.go:",
     "event_token_project_key_test.go:", "deregister_test.go:", "provision_only_test.go:",
+    "reencrypt_test.go:",
 )
 COMPILE_MARKERS = ("build failed", "undefined:", "declared and not used", "cannot use")
 

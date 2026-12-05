@@ -5,11 +5,77 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
 
 const testKEK = "a-fake-signing-key-that-is-at-least-32-bytes-long"
+
+func TestLegacyFormatGolden(t *testing.T) {
+	const golden = "000102030405060708090a0b444b77a244a6694c6963275bc2a43055462cda68a62f9be90b25653ac4cc4885b8"
+	const plaintext = "golden-credential"
+	sealer, err := NewRotatingSealer([]byte(testKEK), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := rand.Reader
+	t.Cleanup(func() { rand.Reader = original })
+	rand.Reader = bytes.NewReader([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+
+	sealed, err := sealer.Seal("channels", plaintext)
+	if err != nil || hex.EncodeToString(sealed) != golden {
+		t.Fatalf("legacy ciphertext differs from the golden envelope: %v", err)
+	}
+	old, err := hex.DecodeString(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sealer.Open("channels", old)
+	if err != nil || got != plaintext {
+		t.Fatalf("could not read the old envelope: %v", err)
+	}
+}
+
+func TestRotatingSealerRejectsWrongKeysWithoutLeaks(t *testing.T) {
+	const (
+		current   = "current-encryption-key-with-32-bytes"
+		wrong     = "another-encryption-key-with-32-bytes"
+		plaintext = "credential-that-must-not-leak"
+	)
+	writer, err := NewRotatingSealer([]byte(testKEK), []byte(current), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := writer.Seal("channels", plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewRotatingSealer([]byte(testKEK), []byte(wrong), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Clone(sealed)
+	tampered[len(tampered)-1] ^= 1
+	for _, attempt := range []struct {
+		sealer *Sealer
+		input  []byte
+	}{
+		{reader, sealed},
+		{writer, tampered},
+	} {
+		got, err := attempt.sealer.Open("channels", attempt.input)
+		if got != "" || err == nil {
+			t.Fatal("opened an unreadable credential")
+		}
+		for _, value := range []string{current, wrong, testKEK, plaintext, hex.EncodeToString(attempt.input)} {
+			if strings.Contains(err.Error(), value) {
+				t.Fatal("decryption error contains sensitive input")
+			}
+		}
+	}
+}
 
 func newTestSealer(t *testing.T) *Sealer {
 	t.Helper()
@@ -78,7 +144,7 @@ func TestScopeIsBoundToTheCiphertext(t *testing.T) {
 func TestDEKDependsOnTheScope(t *testing.T) {
 	s := newTestSealer(t)
 
-	if bytes.Equal(s.dek("channels"), s.dek("other-scope")) {
+	if bytes.Equal(s.legacy.dek("channels"), s.legacy.dek("other-scope")) {
 		t.Fatal("two scopes derived the same key — the scope is not in the derivation")
 	}
 }
@@ -89,7 +155,7 @@ func TestDEKDependsOnTheScope(t *testing.T) {
 func TestOpenPassesTheScopeAsAdditionalData(t *testing.T) {
 	s := newTestSealer(t)
 
-	gcm, err := s.gcm("channels")
+	gcm, err := s.legacy.gcm("channels")
 	if err != nil {
 		t.Fatalf("gcm: %v", err)
 	}
@@ -110,7 +176,7 @@ func TestSealPassesTheScopeAsAdditionalData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
-	gcm, err := s.gcm("channels")
+	gcm, err := s.legacy.gcm("channels")
 	if err != nil {
 		t.Fatalf("gcm: %v", err)
 	}

@@ -8,8 +8,9 @@
 // Environment:
 //
 //	SERVICE_JWT_SECRET               HS256 key, >= 32 bytes. Operator-set via
-//	                                 the plugin's config.signingKey. Also the
-//	                                 KEK for sealing SPA-written credentials.
+//	                                 config.signingKey and used for legacy credentials.
+//	SERVICE_ENCRYPTION_KEY           optional separate key for stored credentials, >= 32 bytes.
+//	SERVICE_PREVIOUS_ENCRYPTION_KEYS optional JSON array of previous encryption keys.
 //	SERVICE_OPERATOR_JWT_SECRET      optional HS256 key for operator/scheduler
 //	                                 tokens and sessions (config.operatorSigningKey).
 //	NOTIFIER_OPERATOR_PASSWORD       shared SPA login secret. Optional: unset
@@ -160,8 +161,7 @@ func main() {
 	// "optional" used to mean "resolved and then read by nothing": the
 	// first deploy shipped a dashboard that asked the operator to paste a
 	// hand-minted JWT into localStorage, which is both unusable and the
-	// wrong secret to hand a browser (SERVICE_JWT_SECRET is also the KEK
-	// sealing every tenant's channel credentials). GET /api/v1/session
+	// wrong secret to hand a browser. GET /api/v1/session
 	// reports whether this is set, so the SPA can tell a typo apart from
 	// a deployment that never configured a password.
 	operatorPassword, err := resolveAWSSecretARN(ctx, "NOTIFIER_OPERATOR_PASSWORD", os.Getenv("NOTIFIER_OPERATOR_PASSWORD"))
@@ -192,7 +192,22 @@ func main() {
 		slog.Warn("SERVICE_OPERATOR_JWT_SECRET unset: operator, scheduler and other privileged tokens verify against SERVICE_JWT_SECRET, which every consumer holds; set config.operatorSigningKey")
 	}
 
-	sealer, err := crypto.NewSealer([]byte(jwtSecret))
+	rawEncryptionKey := os.Getenv("SERVICE_ENCRYPTION_KEY")
+	encryptionKey, err := resolveAWSSecretARN(ctx, "SERVICE_ENCRYPTION_KEY", rawEncryptionKey)
+	if err != nil {
+		slog.Error("could not resolve SERVICE_ENCRYPTION_KEY")
+		os.Exit(2)
+	}
+	if (rawEncryptionKey != "" && encryptionKey == "") || strings.HasPrefix(encryptionKey, "${secret:") {
+		slog.Error("SERVICE_ENCRYPTION_KEY did not resolve to a non-empty key")
+		os.Exit(2)
+	}
+	previousKeys, err := loadPreviousEncryptionKeys(ctx)
+	if err != nil {
+		slog.Error("invalid SERVICE_PREVIOUS_ENCRYPTION_KEYS", "err", err)
+		os.Exit(2)
+	}
+	sealer, err := crypto.NewRotatingSealer([]byte(jwtSecret), []byte(encryptionKey), previousKeys)
 	if err != nil {
 		slog.Error("credential sealer unavailable", "err", err)
 		os.Exit(2)
@@ -309,6 +324,7 @@ func main() {
 		slog.Error("could not seed declarative channels", "err", err)
 		os.Exit(1)
 	}
+	reg.ReencryptCredentials(ctx)
 
 	cooldown, err := resolveCooldown()
 	if err != nil {
@@ -474,6 +490,30 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("exited cleanly")
+}
+
+func loadPreviousEncryptionKeys(ctx context.Context) ([][]byte, error) {
+	value := os.Getenv("SERVICE_PREVIOUS_ENCRYPTION_KEYS")
+	if value == "" {
+		return nil, nil
+	}
+	raw, err := resolveAWSSecretARN(ctx, "SERVICE_PREVIOUS_ENCRYPTION_KEYS", value)
+	if err != nil {
+		return nil, errors.New("could not resolve previous encryption keys")
+	}
+	var entries []string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
+		return nil, errors.New("expected a JSON array of previous encryption keys")
+	}
+	keys := make([][]byte, 0, len(entries))
+	for i, entry := range entries {
+		key, err := resolveAWSSecretARN(ctx, "previous encryption key", entry)
+		if err != nil || strings.HasPrefix(key, "${secret:") {
+			return nil, fmt.Errorf("could not resolve previous encryption key %d", i+1)
+		}
+		keys = append(keys, []byte(key))
+	}
+	return keys, nil
 }
 
 // managedChannelJSON is the wire shape of one entry in NOTIFIER_CHANNELS.

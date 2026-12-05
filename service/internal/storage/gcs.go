@@ -119,6 +119,41 @@ func (s *GCSStore) PutIfAbsent(ctx context.Context, path string, body []byte) (b
 	}
 }
 
+func (s *GCSStore) UpdateObject(ctx context.Context, path string, update func([]byte) ([]byte, error)) (bool, error) {
+	client, ok := s.obj.(*gcsClientObjects)
+	if !ok {
+		return false, errors.New("gcs object updates are unavailable")
+	}
+	obj := client.b.Object(strings.TrimPrefix(path, "/"))
+	r, err := obj.NewReader(ctx)
+	if errors.Is(mapGCSErr(err), errGCSNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	body, err := io.ReadAll(r)
+	if err != nil {
+		return false, err
+	}
+	next, err := update(body)
+	if err != nil || next == nil {
+		return false, err
+	}
+	w := obj.If(gcs.Conditions{GenerationMatch: r.Attrs.Generation}).NewWriter(ctx)
+	w.ChunkSize = 0
+	if _, err := w.Write(next); err != nil {
+		_ = w.Close()
+		return false, err
+	}
+	err = mapGCSErr(w.Close())
+	if errors.Is(err, errGCSPrecondition) || errors.Is(err, errGCSNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 type gcsClientObjects struct {
 	b *gcs.BucketHandle
 }

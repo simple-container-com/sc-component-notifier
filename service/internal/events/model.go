@@ -164,7 +164,7 @@ type ChannelRecord struct {
 	ChatID string `json:"chatId,omitempty"`
 	URL    string `json:"url,omitempty"`
 
-	// Credential is the sealed token (AES-256-GCM under a per-tenant
+	// Credential is the sealed token (AES-256-GCM under a per-scope
 	// DEK). NEVER rendered to the SPA — reads return HasCredential
 	// instead. Empty for a managed channel, whose credential comes from
 	// the SC secrets registry at boot and is never persisted at all.

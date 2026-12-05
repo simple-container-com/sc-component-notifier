@@ -212,7 +212,8 @@ var componentDefaultsJSON = func() []byte {
 		// Channel credentials, split out of NOTIFIER_CHANNELS at
 		// PreProvision so they bind as a secret env rather than plain env.
 		"secrets": map[string]any{
-			"NOTIFIER_CHANNEL_SECRETS": "$$sc:${resource:${name}.channel-secrets-json}",
+			"NOTIFIER_CHANNEL_SECRETS":         "$$sc:${resource:${name}.channel-secrets-json}",
+			"SERVICE_PREVIOUS_ENCRYPTION_KEYS": "$$sc:${resource:${name}.previous-encryption-keys-json}",
 		},
 		// Read only by the cloudrun template (CONTRACT.md section 2);
 		// aws-lambda ignores it. AWS-only env is blanked, the bucket is
@@ -351,7 +352,10 @@ func schedulerTickRequest(requestID, path string) string {
 	return pApi.DefaultsSentinel + string(b)
 }
 
-var provisionOnlyFields = []string{"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey", "acceptLegacyTenantKey"}
+var provisionOnlyFields = []string{
+	"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey", "acceptLegacyTenantKey",
+	"encryptionKey", "previousEncryptionKeys",
+}
 
 func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scpluginv1.SchemaResponse, error) {
 	return &scpluginv1.SchemaResponse{
@@ -445,6 +449,7 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				"eventTokenTTL",
 				// Signs operator/scheduler tokens; see ComponentSecretEnvMap.
 				"operatorSigningKey",
+				"encryptionKey", "previousEncryptionKeys",
 				// Also accept master-signed tenant tokens. Provision-only.
 				"acceptLegacyTenantKey",
 				// Deregister a publisher when its stack is destroyed
@@ -460,11 +465,6 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 		// plaintext never lands in a Lambda's environment — and the
 		// service resolves the ARN at startup
 		// (service/cmd/notifier/secret_resolver.go).
-		//
-		// `signingKey` is the root of every token this component
-		// accepts AND the KEK under which SPA-written channel
-		// credentials are sealed, so it is the one value that must
-		// never travel as plain env.
 		//
 		// Every entry here is a contract with BOTH sides, and the
 		// service half is the half that gets forgotten: the binding
@@ -484,6 +484,7 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// Verifies operator/scheduler tokens instead of signingKey,
 				// which every publisher holds. Provision-only.
 				"operatorSigningKey": "SERVICE_OPERATOR_JWT_SECRET",
+				"encryptionKey":      "SERVICE_ENCRYPTION_KEY",
 			}},
 		},
 
@@ -576,6 +577,11 @@ func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string
 		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, tErr)
 	}
 
+	previousKeysJSON, err := previousEncryptionKeysJSON(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, err)
+	}
+
 	selfURL := notifier.SelfURLFromConfig(raw)
 
 	tpl := map[string]string{
@@ -601,14 +607,39 @@ func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string
 		// a secret inside ComponentDefaults, because those defaults
 		// ship to every operator and must not assume one stack's secret
 		// names.
-		"scheduler-token":          notifier.SchedulerTokenFromConfig(raw),
-		"accept-legacy-tenant-key": acceptLegacyTenantKey(raw),
-		"channels-json":            redactedChannels,
-		"channel-secrets-json":     channelSecrets,
-		"cooldown":                 notifier.CooldownFromConfig(raw),
-		"event-token-ttl":          eventTTL.String(),
+		"scheduler-token":               notifier.SchedulerTokenFromConfig(raw),
+		"accept-legacy-tenant-key":      acceptLegacyTenantKey(raw),
+		"channels-json":                 redactedChannels,
+		"channel-secrets-json":          channelSecrets,
+		"cooldown":                      notifier.CooldownFromConfig(raw),
+		"event-token-ttl":               eventTTL.String(),
+		"previous-encryption-keys-json": previousKeysJSON,
 	}
 	return tpl, summaries, nil
+}
+
+func previousEncryptionKeysJSON(raw map[string]any) (string, error) {
+	current, _ := raw["encryptionKey"].(string)
+	if raw["encryptionKey"] != nil && current == "" {
+		return "", fmt.Errorf("encryptionKey must be a non-empty secret reference")
+	}
+	if raw["previousEncryptionKeys"] == nil {
+		return "[]", nil
+	}
+	encoded, err := json.Marshal(raw["previousEncryptionKeys"])
+	var previous []string
+	if err != nil || json.Unmarshal(encoded, &previous) != nil {
+		return "", fmt.Errorf("previousEncryptionKeys must be a list of secret references")
+	}
+	if len(previous) > 0 && current == "" {
+		return "", fmt.Errorf("previousEncryptionKeys requires encryptionKey")
+	}
+	for i, key := range previous {
+		if key == "" || strings.HasPrefix(key, "${secret:") {
+			return "", fmt.Errorf("previousEncryptionKeys entry %d did not resolve to a secret", i+1)
+		}
+	}
+	return string(encoded), nil
 }
 
 // logChannelSummaries puts the configured channels in the deploy log
