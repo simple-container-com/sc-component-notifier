@@ -353,7 +353,7 @@ func schedulerTickRequest(requestID, path string) string {
 }
 
 var provisionOnlyFields = []string{
-	"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey", "acceptLegacyTenantKey",
+	"operatorPassword", "schedulerToken", "migrationToken", "channels", "operatorSigningKey", "acceptLegacyTenantKey", "signingKey",
 	"encryptionKey", "previousEncryptionKeys",
 }
 
