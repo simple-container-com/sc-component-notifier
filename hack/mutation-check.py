@@ -147,6 +147,8 @@ MONGOX = "service/internal/mongox/notprimary.go"
 PLG_CONFIG = "plugin/internal/config.go"
 PLG_CHANNELS = "plugin/internal/channels_cfg.go"
 PLG_TENANTENV = "plugin/internal/tenant_env.go"
+PLG_PROJKEY = "plugin/internal/project_key.go"
+PLG_DEREG = "plugin/internal/deregister.go"
 PLG_COMPUTE = "plugin/internal/compute.go"
 PLG_MAIN = "plugin/cmd/sc-component-notifier/main.go"
 
@@ -1223,14 +1225,30 @@ MUTATIONS = [
      '^(TestProcessMintsTheProjectClaim)$', 1),
 
     ("tenantkey", 'compute ignores the header project', PLG_MAIN, PLG_CMD_PKG,
-     'Project:  req.GetHeader().GetProjectName(),',
-     'Project:  "",',
+     'Project:       req.GetHeader().GetProjectName(),',
+     'Project:       "",',
      '^(TestProcessorConfig_ProjectFromHeader)$', 1),
 
     ("tenantkey", 'deregister ignores the header project', 'plugin/internal/deregister.go', PLUGIN_PKG,
-     'deregisterOne(ctx, stack, req.GetHeader().GetProjectName(), u, raw)',
-     'deregisterOne(ctx, stack, "", u, raw)',
+     'deregisterOne(ctx, stack, req.GetHeader().GetProjectName(), u, raw, NewSecretResolver(req.GetHeader()))',
+     'deregisterOne(ctx, stack, "", u, raw, NewSecretResolver(req.GetHeader()))',
      '^(TestPreDestroy_DeregistersConsumerWithTokenForThatStackOnly)$', 1),
+    # ------------------------------------------------------- project key
+    ("projectkey", "project key resolved but not used", PLG_PROJKEY, PLUGIN_PKG,
+     "if v, ok := resolve(ctx, ProjectKeyRef(resName, project)); ok {",
+     "if v, ok := resolve(ctx, ProjectKeyRef(resName, project)); ok && false {",
+     "TestTenantSigningKey_UsesProjectKeyWhenCoreHasIt", 1),
+
+    ("projectkey", "deregister ignores the project key", PLG_DEREG, PLUGIN_PKG,
+     "\tsigningKey, _ = TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
+     "\t_, _ = TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
+     "TestTenantSigningKey_UsesProjectKeyWhenCoreHasIt", 1),
+
+    ("projectkey", "consumer tokens ignore the project key", PLG_COMPUTE, PLUGIN_PKG,
+     "\tsigningKey, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
+     "\t_, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
+     "TestProcess_SignsConsumerTokensWithProjectKey", 1),
+
 ]
 
 TEST_FILE_PREFIXES = (

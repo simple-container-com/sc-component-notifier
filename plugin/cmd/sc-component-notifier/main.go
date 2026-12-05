@@ -752,8 +752,9 @@ func (p *notifierPlugin) ComputeProcess(stdctx context.Context, req *scpluginv1.
 // processor mints.
 func (p *notifierPlugin) processorConfig(req *scpluginv1.ComputeProcessRequest) notifier.ProcessorConfig {
 	return notifier.ProcessorConfig{
-		Progress: p.progress,
-		Project:  req.GetHeader().GetProjectName(),
+		Progress:      p.progress,
+		Project:       req.GetHeader().GetProjectName(),
+		ResolveSecret: notifier.NewSecretResolver(req.GetHeader()),
 	}
 }
 
