@@ -124,3 +124,27 @@ func TestProcess_SignsConsumerTokensWithProjectKey(t *testing.T) {
 		t.Error("event token still verifies with signingKey")
 	}
 }
+
+// Core strips signingKey from a consumer's view (provision-only): the project
+// key signs, and a project without one fails naming the secret to seal.
+func TestProcess_ConsumerWithoutSigningKey(t *testing.T) {
+	RegisterTestingT(t)
+	const projectKey = "the-project-key-for-app-0123456789abcdef"
+	resolve := func(_ context.Context, ref string) (string, bool) {
+		if ref == "my-notifier-project-key--app" {
+			return projectKey, true
+		}
+		return "", false
+	}
+	in := consumerInput("app--staging", "notify.example.com")
+	delete(in.Descriptor.Config.Config.(map[string]any), "signingKey")
+
+	c := newCollector("app--staging")
+	Expect(runProcessWith(t, in, c, ProcessorConfig{Project: "app", ResolveSecret: resolve})).To(Succeed())
+	tok := envVar(t, c.SecretEnvVariables(), "SC_NOTIFY_TOKEN").Value
+	_, err := jwt.Parse(tok, func(*jwt.Token) (any, error) { return []byte(projectKey), nil })
+	Expect(err).ToNot(HaveOccurred())
+
+	err = runProcessWith(t, in, newCollector("app--staging"), ProcessorConfig{Project: "other", ResolveSecret: resolve})
+	Expect(err).To(MatchError(ContainSubstring(`"my-notifier-project-key--other"`)))
+}

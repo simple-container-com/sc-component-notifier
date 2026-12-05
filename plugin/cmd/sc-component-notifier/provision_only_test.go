@@ -23,11 +23,11 @@ func TestSchema_ComponentProvisionOnlyFields(t *testing.T) {
 		t.Fatalf("component_provision_only_fields = %v, want one entry for %q", m, notifierApi.ResourceType)
 	}
 	got := slices.Sorted(slices.Values(m[notifierApi.ResourceType].GetValues()))
-	want := []string{"acceptLegacyTenantKey", "channels", "encryptionKey", "migrationToken", "operatorPassword", "operatorSigningKey", "previousEncryptionKeys", "schedulerToken"}
+	want := []string{"acceptLegacyTenantKey", "channels", "encryptionKey", "migrationToken", "operatorPassword", "operatorSigningKey", "previousEncryptionKeys", "schedulerToken", "signingKey"}
 	if !slices.Equal(got, want) {
 		t.Errorf("provision-only fields = %v, want %v", got, want)
 	}
-	for _, k := range []string{"signingKey", "ingress", "eventTokenTTL", "tenantEnvironments", "deregisterOnDestroy"} {
+	for _, k := range []string{"ingress", "eventTokenTTL", "tenantEnvironments", "deregisterOnDestroy"} {
 		if slices.Contains(got, k) {
 			t.Errorf("%s is read by ComputeProcess and must never be provision-only", k)
 		}
