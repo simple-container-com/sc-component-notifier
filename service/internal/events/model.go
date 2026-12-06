@@ -7,6 +7,7 @@
 package events
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -128,6 +129,14 @@ type Delivery struct {
 	// point at the right fix.
 	Permanent bool `json:"permanent,omitempty"`
 
+	// RequeuedAt is set when an operator re-queued a given-up row from
+	// the SPA. Kept on the row rather than inferred, because Requeue
+	// resets Attempts: without this field a re-queued row is
+	// indistinguishable from one that was never tried, and "did
+	// somebody already press retry on this" is the first question
+	// asked when an alert arrives twice.
+	RequeuedAt *time.Time `json:"requeuedAt,omitempty"`
+
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -141,6 +150,45 @@ const MaxDeliveryAttempts = 5
 
 // Done reports whether the row has reached a terminal state.
 func (d *Delivery) Done() bool { return d.DeliveredAt != nil || d.GiveUpAt != nil }
+
+// Requeue clears the terminal state so the next drain picks the row up
+// again. For the SPA's retry button.
+//
+// Attempts is reset to 0, not preserved. A row that gave up after five
+// attempts would otherwise be re-queued already exhausted: the drain
+// would attempt it once, see Attempts >= MaxDeliveryAttempts, and give
+// up again — a retry button that visibly does nothing. The attempt
+// history is not lost silently, because RequeuedAt records that the
+// counter was reset and by whose action.
+//
+// Refuses a row that is not terminal. Re-queueing a row that is still
+// pending would reset the counter of a delivery mid-chain, which is
+// how one notification becomes an unbounded number of them — the
+// 2026-09-19 incident's exact shape, re-entered through the UI.
+func (d *Delivery) Requeue(now time.Time) error {
+	if !d.Done() {
+		return fmt.Errorf("delivery %s is still pending (attempt %d of %d) — "+
+			"it will be retried by the next scheduled drain without being re-queued",
+			d.ID, d.Attempts, MaxDeliveryAttempts)
+	}
+	if d.DeliveredAt != nil {
+		// Delivered rows are refused separately, because "retry" on one
+		// means "send this message again", and a second copy of an
+		// alert that already arrived is the failure mode this whole
+		// package is shaped around.
+		return fmt.Errorf("delivery %s was delivered at %s — re-sending it would duplicate an alert that already arrived",
+			d.ID, d.DeliveredAt.UTC().Format(time.RFC3339))
+	}
+	d.GiveUpAt = nil
+	d.Permanent = false
+	d.Attempts = 0
+	d.LastTriedAt = nil
+	d.RequeuedAt = &now
+	// LastError is KEPT. It is why the operator is pressing retry, and
+	// clearing it would leave the row looking untried while the next
+	// drain has not run yet.
+	return nil
+}
 
 // DefaultCooldown is the per-(source, subject, kind) quiet period.
 //

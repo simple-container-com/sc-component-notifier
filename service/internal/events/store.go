@@ -43,6 +43,23 @@ type Store interface {
 	// including terminal ones.
 	ListDeliveries(ctx context.Context, limit int) ([]*Delivery, error)
 
+	// RequeueDelivery moves a TERMINAL row back into the pending set,
+	// for the SPA's retry button.
+	//
+	// Separate from PutDelivery rather than folded into it, because the
+	// two have opposite cleanup duties and only one of them runs on the
+	// hot path. PutDelivery writes done/ and deletes pending/; this
+	// writes pending/ and deletes done/. Making PutDelivery do both
+	// would add a delete to every drain attempt — the one call path
+	// that must stay cheap — to serve an operator action that happens
+	// by hand.
+	//
+	// The caller resets the row's terminal fields (see
+	// Delivery.Requeue); the store only relocates it, so a future
+	// caller cannot half-reset a row and have the store silently
+	// complete it.
+	RequeueDelivery(ctx context.Context, d *Delivery) error
+
 	// PutChannel writes a channel record.
 	PutChannel(ctx context.Context, c *ChannelRecord) error
 
