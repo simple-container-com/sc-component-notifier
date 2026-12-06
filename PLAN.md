@@ -15,12 +15,12 @@ and two of them are already stale (noted below, with the evidence).
 
 | Slice | State | Evidence |
 |---|---|---|
-| P0 — make the pipe real | **code done, live E2E owed** | see below |
+| P0 — make the pipe real | **code done; E2E scripted, not yet run live** | `hack/e2e-telegram` |
 | P1 — routing table & defaults | **shipped and deployed** | `6a251ad`, PR #32 |
 | P2 — SPA: channels, routes, defaults, test-send | **shipped and deployed** | `c41f0c1`, PR #33 |
 | P3 — email channel via SES | **dropped** — see below | — |
 | P4 — observatory alerting engine | not started, wants P0's E2E first | — |
-| P5 — Kubernetes + hardening | not started; **webhook SSRF is now closed** | `channel.RefuseInternalIP` |
+| P5 — Kubernetes + hardening | not started; **webhook SSRF is now closed** | `4f22fe6`, PR #35 |
 
 Design dependency order is P0 → P1 → (P2, P3 in parallel) → P4 → P5. P1
 and P2 are done, P3 is dropped, so **P4 is the next feature slice** and
@@ -52,6 +52,14 @@ deployed slice.** Nothing in either repo's CI notices the gap, and
 why the field exists — see the docstring on
 `service/cmd/notifier/version_wire_test.go`). Add the pin bump to the
 end of every slice, or it accumulates again.
+
+**It accumulated again the same day.** As of PR #35 merging
+(`4f22fe6`, released `v2026.12.06-4f22fe6` at 18:05Z) the pin still
+reads `v2026.12.06-c41f0c1` and so does `/health`, which means **the
+SSRF fix is merged, released, and not running.** Two releases now sit
+ahead of the pin — `9d27399` (PLAN.md only, nothing to deploy) and
+`4f22fe6` (a real behaviour change). Bumping to `4f22fe6` picks up both.
+The bump is a forge-repo change and operator-gated.
 
 Two mechanics that make a bump cheap but also make it easy to get wrong:
 
@@ -126,6 +134,43 @@ docstring, and it needs a test per layer, not one test for both.
 Script the E2E under `hack/` rather than doing it by hand. The project's
 history is that deploy and wiring defects only ever appear live, so this
 is a procedure we will run again.
+
+**That script now exists: [`hack/e2e-telegram`](hack/e2e-telegram).** It
+is written and syntax-checked but **has never been run against a live
+deployment**, so treat its first run as part of the test rather than as
+a verification. Two modes:
+
+- `hack/e2e-telegram` (default, `MODE=replay`) — posts the event the way
+  a publisher does, with a deterministic id, then posts the *same id*
+  again. Needs `NOTIFIER_URL`, `NOTIFIER_PASSWORD` and an `op:"event"`
+  JWT in `NOTIFIER_EVENT_TOKEN`. Exercises the notifier's half of the
+  pipe end to end without touching a fleet stack.
+- `MODE=live hack/e2e-telegram` — prompts *you* to fail a real dump and
+  then to replay the callback, and asserts on what arrived in between.
+  It deliberately kills nothing itself: terminating a worker in a fleet
+  stack is an operator action.
+
+What it checks, and why each one is in there rather than assumed:
+
+| Step | Asserts | Because |
+|---|---|---|
+| 1 | `/health` 200 + prints the running version | `/healthz` is unreachable on Cloud Run (trap 21); and "merged" ≠ "running", so the version is printed next to the test to catch validating the *previous* build |
+| 2 | operator login 200, **and** `password_set:true` | a 200 on a deployment with no password configured proves nothing (trap 19) |
+| 3 | at least one `telegram` channel exists | otherwise the DoD is unmeetable and every later step would pass vacuously |
+| 4 | first POST → `status:"accepted"` | `"duplicate"` here means the id was already used and the whole run proves nothing |
+| 5 | polls deliveries → **exactly one** settled telegram row, not `gave-up` | a row stuck `pending` is a drain-wiring fault, not a slow send; one row is the anti-duplicate assertion |
+| 6 | replay → `status:"duplicate"`, 200, **and still one delivery row** | the API agreeing with itself is not proof; the row count is the independent check |
+
+The two eyeball checks it cannot do for you are called out in its own
+output: that one message *arrived and rendered legibly*, and that a
+second one did not.
+
+**Known limitation, stated rather than hidden:** `MODE=replay` exercises
+only the notifier's dedupe layer. The *other* idempotency layer is in
+`sc-component-backup` (the already-terminal branch returning before the
+publish), so breaking either one alone still yields no duplicate and
+this script would stay green. Closing that needs a test in that repo —
+a cross-repo change, and so not something to fold into a notifier PR.
 
 ## 2. Webhook SSRF — pulled out of P5 and SHIPPED
 

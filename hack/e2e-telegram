@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) Simple Container
+#
+# P0's definition of done, as a script.
+#
+#   kill a worker / fail a dump in a real stack
+#     -> exactly ONE Telegram message arrives
+#   replay the callback
+#     -> NO second message
+#
+# Why this is a script and not a runbook: every fault this component has
+# produced so far was invisible to a green build and appeared on the
+# first real deploy (TRAPS.md 18, 19, 21 — three of them, two within an
+# hour of each other). Every test in the repo is our handlers talking to
+# our own fakes, so "a publisher can make a Telegram message appear" has
+# never actually been observed. That is the largest piece of unvalidated
+# surface in the project, and it gates P4.
+#
+# It is a procedure we will run again after every pin bump, which is the
+# other reason it is a file.
+#
+# WHAT THIS DOES NOT DO: it does not kill anything. Terminating a worker
+# in a fleet stack is an operator action and is deliberately left to you
+# (see MODE=live below). The script's job is to observe, and to be
+# precise about what it observed.
+#
+# Usage:
+#   hack/e2e-telegram                 # MODE=replay (default, safe)
+#   MODE=live hack/e2e-telegram       # you fail a real dump; we watch
+#
+# Required:
+#   NOTIFIER_URL        e.g. https://notify.simple-forge.com
+#   NOTIFIER_PASSWORD   the operator password (read by the SPA login)
+# Required for MODE=replay only:
+#   NOTIFIER_EVENT_TOKEN   an op:"event" JWT (any publisher's works)
+#
+# Nothing here prints a credential. Tokens are passed via header from a
+# variable and the script's own `set -x` is never enabled.
+
+set -euo pipefail
+
+MODE="${MODE:-replay}"
+: "${NOTIFIER_URL:?set NOTIFIER_URL, e.g. https://notify.simple-forge.com}"
+: "${NOTIFIER_PASSWORD:?set NOTIFIER_PASSWORD (the operator login password)}"
+
+# Cloud Run reserves paths ending in `z` and answers /healthz with its
+# own 404 before the container sees it, which reads a healthy service as
+# down (TRAPS.md 21). /health is served for exactly this reason. Probe
+# the portable one.
+HEALTH_PATH="/health"
+
+COOKIE_JAR="$(mktemp -t scn-e2e-cookies.XXXXXX)"
+WORK="$(mktemp -d -t scn-e2e.XXXXXX)"
+trap 'rm -rf "$COOKIE_JAR" "$WORK"' EXIT
+
+say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+fail() { printf '\n\033[31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
+pass() { printf '\033[32m  ok\033[0m %s\n' "$*"; }
+
+# curl with the arguments this whole script wants: fail on transport
+# error, no progress meter, a bounded wait, and the body on stdout with
+# the status appended on its own line so one call yields both.
+req() {
+	curl -sS --max-time 30 -w '\n%{http_code}' "$@"
+}
+body()   { sed '$d' <"$1"; }
+status() { tail -n1 <"$1"; }
+
+# ---------------------------------------------------------------- health
+
+say "1. The service is up, and this is the build we are testing"
+
+req "$NOTIFIER_URL$HEALTH_PATH" >"$WORK/health" || fail "cannot reach $NOTIFIER_URL$HEALTH_PATH"
+[ "$(status "$WORK/health")" = 200 ] || fail "$HEALTH_PATH returned $(status "$WORK/health")"
+
+VERSION="$(body "$WORK/health" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+[ -n "$VERSION" ] || fail "$HEALTH_PATH has no version field; is this the notifier?"
+pass "serving $VERSION"
+
+# The point of printing this next to the version: "merged" and "running"
+# are different facts in this project, and the gap between them has
+# already cost a day. If the version above is not the commit you think
+# you are testing, stop — the pin in forge's .sc/stacks/infra/server.yaml
+# has not moved yet and you are about to validate the previous build.
+info "if that is not the build you merged, the forge-side pin has not moved yet"
+
+# ------------------------------------------------------- operator login
+
+say "2. Operator login works (TRAPS.md 19: this was once resolved-and-unread)"
+
+# The password is JSON-encoded via argv rather than interpolated: a
+# password containing a quote or a backslash would otherwise produce a
+# malformed body and a 400 that reads exactly like a wrong password.
+# Passed as argv, not stdin, and never echoed.
+LOGIN_BODY="$(python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1]}))' "$NOTIFIER_PASSWORD")"
+
+req -X POST "$NOTIFIER_URL/api/v1/login" \
+	-H 'Content-Type: application/json' \
+	-c "$COOKIE_JAR" \
+	--data-binary "$LOGIN_BODY" \
+	>"$WORK/login"
+
+case "$(status "$WORK/login")" in
+200) pass "logged in; session cookie held in a temp jar" ;;
+401) fail "password rejected. GET $NOTIFIER_URL/api/v1/session reports whether one is configured at all — a 401 for 'no password set' and for 'wrong password' look identical otherwise" ;;
+*)   fail "login returned $(status "$WORK/login")" ;;
+esac
+
+# A session probe sanity check. `password_set:false` means the deployment
+# has no operator password, in which case the 200 above proves nothing.
+req "$NOTIFIER_URL/api/v1/session" >"$WORK/session"
+grep -q '"password_set":true' "$WORK/session" \
+	|| fail "the deployment reports no operator password configured; the login above is not a real gate"
+pass "the deployment does have a password configured"
+
+# ------------------------------------------- a Telegram channel exists
+
+say "3. There is a Telegram channel that could receive this"
+
+req -b "$COOKIE_JAR" "$NOTIFIER_URL/api/v1/channels" >"$WORK/channels"
+[ "$(status "$WORK/channels")" = 200 ] || fail "GET /api/v1/channels returned $(status "$WORK/channels")"
+
+TG_CHANNELS="$(body "$WORK/channels" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception as e:
+    sys.exit(f"channels response is not JSON: {e}")
+items = doc if isinstance(doc, list) else doc.get("channels", [])
+for c in items:
+    if c.get("type") == "telegram":
+        print(c.get("name", ""))
+')"
+[ -n "$TG_CHANNELS" ] || fail "no telegram channel is configured; this DoD cannot be met until one is"
+info "telegram channels: $(echo "$TG_CHANNELS" | tr '\n' ' ')"
+pass "$(echo "$TG_CHANNELS" | wc -l | tr -d ' ') telegram channel(s) configured"
+
+# --------------------------------------------------------- the event
+
+# The id IS the idempotency key and the entire defence against duplicate
+# alerts, so the replay below must reuse this exact value. Derived from
+# a fixed run id rather than $RANDOM per POST: a publisher that
+# randomises its id gets no dedupe protection, and a test that
+# randomises per request would not be testing dedupe at all.
+RUN_ID="e2e-$(date -u +%Y%m%dT%H%M%SZ)"
+EVENT_ID="backup.failed:sc-component-notifier-e2e:$RUN_ID"
+
+post_event() {
+	req -X POST "$NOTIFIER_URL/api/v1/events" \
+		-H 'Content-Type: application/json' \
+		-H "Authorization: Bearer $NOTIFIER_EVENT_TOKEN" \
+		--data-binary "$(python3 - "$EVENT_ID" "$RUN_ID" <<'PY'
+import json, sys
+print(json.dumps({
+    "id": sys.argv[1],
+    "kind": "backup.failed",
+    "severity": "error",
+    "subject": "sc-component-notifier-e2e",
+    "title": "E2E: simulated dump failure",
+    "body": "Posted by hack/e2e-telegram to validate the publisher->notifier->Telegram pipe. "
+            "Run " + sys.argv[2] + ". Safe to ignore.",
+    "labels": {"e2e": "true", "run": sys.argv[2]},
+}))
+PY
+)"
+}
+
+if [ "$MODE" = live ]; then
+	say "4. LIVE mode — over to you"
+	cat <<EOF
+
+    Fail a real dump, or kill a backup worker, in a stack that declares
+    this notifier under \`uses:\`. Do it now; this script will then look
+    for what arrived.
+
+    The DoD's first half is yours to confirm with your own eyes: ONE
+    Telegram message, not zero and not two. No API read can tell you a
+    message rendered legibly in a Telegram client.
+
+    Press RETURN once the failure has been triggered.
+EOF
+	read -r _
+	EVENT_ID=""   # we did not choose the id; find it below by recency
+else
+	: "${NOTIFIER_EVENT_TOKEN:?MODE=replay needs NOTIFIER_EVENT_TOKEN (an op:\"event\" JWT)}"
+
+	say "4. Publish the event the way a publisher does"
+	post_event >"$WORK/post1"
+	case "$(status "$WORK/post1")" in
+	200) : ;;
+	401) fail "event token rejected (401). An expired token is a 401 by design, never a silent drop — refresh via POST /api/v1/events/token (TRAPS.md 20)" ;;
+	400) fail "ingest refused the event body: $(body "$WORK/post1")" ;;
+	*)   fail "POST /api/v1/events returned $(status "$WORK/post1"): $(body "$WORK/post1")" ;;
+	esac
+
+	FIRST_STATUS="$(body "$WORK/post1" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+	[ "$FIRST_STATUS" = accepted ] \
+		|| fail "first POST reported status=$FIRST_STATUS, want 'accepted'. If it says 'duplicate', this id was used before and the run proves nothing — pick a new RUN_ID"
+	pass "accepted: $EVENT_ID"
+fi
+
+# ------------------------------------------------- the delivery landed
+
+say "5. It routed to Telegram and the send actually succeeded"
+
+# Delivery is drained by a scheduler tick, so this polls rather than
+# reading once. A single immediate read would mostly observe `pending`
+# and tell us nothing about whether the send works.
+DEADLINE=$(( $(date +%s) + 180 ))
+DELIVERED=""
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+	req -b "$COOKIE_JAR" "$NOTIFIER_URL/api/v1/deliveries?limit=200" >"$WORK/deliveries"
+	[ "$(status "$WORK/deliveries")" = 200 ] || fail "GET /api/v1/deliveries returned $(status "$WORK/deliveries")"
+
+	SUMMARY="$(body "$WORK/deliveries" | python3 - "${EVENT_ID:-}" <<'PY'
+import json, sys
+want = sys.argv[1]
+doc = json.load(sys.stdin)
+rows = doc if isinstance(doc, list) else doc.get("deliveries", [])
+# In live mode we did not choose the id, so fall back to the most recent
+# backup.failed row. Narrow, and stated: a wider net would let an
+# unrelated delivery pass this check.
+if not want:
+    cands = [r for r in rows if r.get("kind") == "backup.failed"]
+    want = cands[0].get("eventId", "") if cands else ""
+mine = [r for r in rows if r.get("eventId") == want]
+tg = [r for r in mine if "telegram" in (r.get("channel") or "")]
+print(json.dumps({
+    "eventId": want,
+    "rows": len(mine),
+    "telegram_rows": len(tg),
+    "statuses": [r.get("status") for r in tg],
+    "attempts": [r.get("attempts") for r in tg],
+    "errors": [r.get("lastError") for r in tg if r.get("lastError")],
+}))
+PY
+)"
+	ROWS="$(echo "$SUMMARY"    | python3 -c 'import json,sys; print(json.load(sys.stdin)["telegram_rows"])')"
+	STATUSES="$(echo "$SUMMARY" | python3 -c 'import json,sys; print(",".join(s or "" for s in json.load(sys.stdin)["statuses"]))')"
+
+	if [ "$ROWS" -gt 0 ] && ! echo "$STATUSES" | grep -q pending; then
+		DELIVERED="$SUMMARY"
+		break
+	fi
+	info "waiting for the drain… telegram rows=$ROWS statuses=${STATUSES:-none}"
+	sleep 10
+done
+
+[ -n "$DELIVERED" ] || fail "no settled telegram delivery within 180s. Last read: $SUMMARY — a row stuck 'pending' means the drain tick is not running, which is a wiring fault, not a slow send"
+
+echo "$DELIVERED" | python3 - <<'PY' || fail "delivery assertion failed (see above)"
+import json, sys
+d = json.load(sys.stdin)
+if "gave-up" in d["statuses"]:
+    sys.exit("the telegram send GAVE UP: " + "; ".join(e or "" for e in d["errors"]))
+if d["telegram_rows"] != 1:
+    sys.exit("expected exactly 1 telegram delivery row, got %d — "
+             "a second row for one event id is a second message"
+             % d["telegram_rows"])
+PY
+pass "one telegram delivery, delivered: $DELIVERED"
+
+say "CHECK THIS BY EYE: exactly one Telegram message, rendered legibly"
+info "an API read cannot tell you a message is readable in a client."
+info "event id: $(echo "$DELIVERED" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eventId"])')"
+
+# ------------------------------------------------- the replay is silent
+
+say "6. Replay the callback — and get NO second message"
+
+if [ "$MODE" = live ]; then
+	cat <<'EOF'
+
+    Replay the worker callback (re-invoke it, or let the retry fire).
+
+    Press RETURN when done.
+EOF
+	read -r _
+else
+	post1_id="$EVENT_ID"
+	post_event >"$WORK/post2"
+	[ "$(status "$WORK/post2")" = 200 ] \
+		|| fail "the replay returned $(status "$WORK/post2") — a duplicate must be a 200, because a publisher that reads non-2xx as 'retry' would hammer an event already handled"
+
+	SECOND_STATUS="$(body "$WORK/post2" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+	[ "$SECOND_STATUS" = duplicate ] \
+		|| fail "the replay reported status=$SECOND_STATUS, want 'duplicate'. This is the duplicate-alert defect: forge-notifier once sent 20+ identical Telegram messages for one notification"
+	pass "replay deduped at ingest (status=duplicate, id unchanged)"
+fi
+
+# Dedupe at ingest is only ONE of the two layers. The other is in
+# sc-component-backup: the already-terminal branch returns before the
+# publish, so a replayed callback never reaches us at all. Breaking
+# either one alone still yields no duplicate — which is exactly why the
+# API-level assertion above cannot be the whole proof, and why the
+# delivery-row count below is checked independently.
+sleep 15
+req -b "$COOKIE_JAR" "$NOTIFIER_URL/api/v1/deliveries?limit=200" >"$WORK/deliveries2"
+body "$WORK/deliveries2" | python3 - "$(echo "$DELIVERED" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eventId"])')" <<'PY'
+import json, sys
+want = sys.argv[1]
+doc = json.load(sys.stdin)
+rows = doc if isinstance(doc, list) else doc.get("deliveries", [])
+tg = [r for r in rows
+      if r.get("eventId") == want and "telegram" in (r.get("channel") or "")]
+if len(tg) != 1:
+    sys.exit("after the replay there are %d telegram delivery rows for %s, want 1. "
+             "A second row means a second message." % (len(tg), want))
+attempts = tg[0].get("attempts")
+print("    delivery row still single; attempts=%s" % attempts)
+PY
+pass "no second delivery row"
+
+say "CHECK THIS BY EYE: no second Telegram message arrived"
+
+# ------------------------------------------------------------- verdict
+
+cat <<EOF
+
+$(printf '\033[32mP0 DoD observed on %s\033[0m' "$VERSION")
+
+  one event        -> one telegram delivery, delivered
+  replayed event   -> deduped, no second delivery row
+
+Both halves of the DoD have an eyeball component this script cannot
+do for you: that one message arrived and rendered, and that a second
+did not. If either is not what you saw, the API agreed with itself
+while the pipe was broken — which is the fault class this component
+keeps producing.
+EOF
