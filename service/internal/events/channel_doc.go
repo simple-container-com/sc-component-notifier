@@ -123,12 +123,19 @@ func ValidateChannelRecord(c *ChannelRecord) error {
 // interesting targets are the cloud metadata endpoint (169.254.169.254)
 // and whatever else answers on the VPC's link-local and loopback space.
 //
-// This is a WRITE-TIME check against literal hosts. It is NOT complete:
-// a hostname that resolves to a blocked address passes here, which is
-// the DNS-rebinding hole. Closing it needs a resolved-IP re-check
-// inside the send path (design §8.2, scheduled in P5) — the two are
-// complementary, and having only this one is strictly better than
-// having neither.
+// This is the WRITE-TIME half of a two-layer guard. It checks literal
+// hosts, which is all an operator-submitted URL offers at write time: a
+// HOSTNAME that resolves to a blocked address passes here, because at
+// write time there is nothing but a name. That half — DNS rebinding — is
+// closed at SEND time by channel's guarded dialler, which inspects the
+// address actually resolved. Both layers call
+// channel.RefuseInternalIP, so there is one definition of "internal".
+//
+// Neither layer is redundant. This one gives the operator an error in
+// the SPA, at the moment they save, naming the address and why; the
+// send-time one catches what no write-time check can see. Breaking
+// either alone leaves the other holding, which is why they have separate
+// tests and separate mutations.
 func ValidateWebhookURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -147,38 +154,12 @@ func ValidateWebhookURL(raw string) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		// A hostname. Allowed — see the DNS-rebinding note above.
+		// A hostname. Allowed here — see the rebinding note above; the
+		// send-time dialler is what covers it.
 		return nil
 	}
-	if err := refuseInternalIP(ip); err != nil {
+	if err := channel.RefuseInternalIP(ip); err != nil {
 		return fmt.Errorf("`url` points at %w", err)
-	}
-	return nil
-}
-
-// refuseInternalIP reports why ip must not be a delivery destination.
-//
-// Split out so the send-time re-check in P5 can call exactly the same
-// predicate: two implementations of "is this address internal" is how
-// one of them ends up more permissive than the other.
-func refuseInternalIP(ip net.IP) error {
-	switch {
-	case ip.IsLoopback():
-		return fmt.Errorf("the loopback address %s — that is this service itself, not a receiver", ip)
-	case ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():
-		// 169.254.0.0/16 and fe80::/10. This is the cloud metadata
-		// endpoint's range, and a notifier that can be pointed at it
-		// is a credential-exfiltration primitive.
-		return fmt.Errorf("the link-local address %s — that range carries the cloud metadata endpoint", ip)
-	case ip.IsUnspecified():
-		return fmt.Errorf("the unspecified address %s", ip)
-	case ip.IsPrivate():
-		// Refused, and this one is a real trade-off: a receiver inside
-		// the same VPC is a legitimate configuration. It is expressible
-		// in server.yaml, which is operator-authored and deploy-gated;
-		// what is refused is submitting one over HTTP to the SPA, where
-		// the request body is the only thing vouching for it.
-		return fmt.Errorf("the private address %s — declare an in-VPC receiver in server.yaml's `channels:` instead, where it is reviewed and deploy-gated", ip)
 	}
 	return nil
 }

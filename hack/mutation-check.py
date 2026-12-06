@@ -94,6 +94,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # prefixing its package with the module it runs in ("plugin:./cmd/...").
 
 EVENTS = "./internal/events/"
+CHAN_PKG = "./internal/channel/"
 TG_PKG = "./internal/channel/telegram/"
 WH_PKG = "./internal/channel/webhook/"
 CRYPTO_PKG = "./internal/crypto/"
@@ -129,6 +130,7 @@ BLOB = "service/internal/events/store_blob.go"
 CHANNEL = "service/internal/channel/channel.go"
 ERRORS = "service/internal/channel/errors.go"
 HTTPC = "service/internal/channel/http.go"
+DIAL = "service/internal/channel/dial.go"
 TG = "service/internal/channel/telegram/telegram.go"
 WH = "service/internal/channel/webhook/webhook.go"
 SEAL = "service/internal/crypto/seal.go"
@@ -335,6 +337,71 @@ MUTATIONS = [
     ("webhook", "SendTimeout back to 3s", HTTPC, WH_PKG,
      "SendTimeout = 15 * time.Second", "SendTimeout = 3 * time.Second",
      "TestSendTimeoutIsGenerous", 1),
+
+    # The SEND-TIME half of the webhook SSRF guard: the dialler that
+    # closes DNS rebinding. Deliberately LAYERED with the write-time
+    # check in events.ValidateWebhookURL, which is the trap this file's
+    # docstring warns about — breaking one layer leaves the other
+    # holding, so each layer gets its own mutation and its own test, and
+    # neither mutation may be caught by the other layer's test.
+    #
+    # Layer 2 unwired entirely. The write-time check still refuses
+    # literal internal IPs, so the `channels` entries below still pass
+    # with this broken; only the send-path tests notice. That asymmetry
+    # is the proof the two layers are independently tested.
+    ("webhook", "send-time dialler guard unwired", DIAL, WH_PKG,
+     "\t\tControl:   refuseInternalDial,\n", "",
+     "^(TestSendToInternalAddressIsRefused|TestSendRefusesAHostnameThatResolvesInternally|TestDefaultClientRefusesLoopback)$", 1),
+
+    # The default client silently becomes unguarded. Every other test in
+    # webhook_test.go opts out of the guard via newLocal (httptest is on
+    # loopback, which the guard refuses), so they ALL still pass with
+    # this mutation — TestDefaultClientRefusesLoopback exists precisely
+    # to be the one that does not.
+    ("webhook", "webhook's default client is unguarded", WH, WH_PKG,
+     "\t\tc = channel.NewHTTPClient()", "\t\tc = channel.NewUnguardedHTTPClient()",
+     "^(TestDefaultClientRefusesLoopback)$", 1),
+
+    # A refused destination classified transient. The queue would
+    # re-resolve four more times, which turns the guard into a race an
+    # attacker wins by retrying.
+    #
+    # `&& false` rather than replacing the condition with `false`: the
+    # branch has to keep REFERENCING errors and the sentinel, or the
+    # mutation fails to compile on an unused import and proves nothing
+    # (first attempt landed INVALID for exactly that).
+    ("webhook", "refused destination retried instead of permanent", WH, WH_PKG,
+     "if errors.Is(err, channel.ErrInternalDestination) {",
+     "if errors.Is(err, channel.ErrInternalDestination) && false {",
+     "^(TestSendToInternalAddressIsRefused|TestSendRefusesAHostnameThatResolvesInternally)$", 1),
+
+    # The Control hook failing OPEN on an address it cannot parse. A
+    # security gate that shrugs at input it does not recognise is a
+    # bypass; post-resolution every real address splits cleanly, so an
+    # unparseable one is unexplained rather than benign.
+    ("webhook", "dial guard fails open on an unparseable address", DIAL, CHAN_PKG,
+     '\t\treturn fmt.Errorf("%w: cannot parse dial address %q: %w", ErrInternalDestination, address, err)',
+     "\t\treturn nil",
+     "^(TestRefuseInternalDialFailsClosedOnAnUnparseableAddress)$", 1),
+
+    ("webhook", "dial guard fails open on a non-IP host", DIAL, CHAN_PKG,
+     '\t\treturn fmt.Errorf("%w: dial address %q has no parseable IP", ErrInternalDestination, address)',
+     "\t\treturn nil",
+     "^(TestRefuseInternalDialFailsClosedOnAnUnparseableAddress)$", 1),
+
+    # The guarded transport hand-rolled instead of cloned from the
+    # stdlib default. Not a security regression — a LATENCY one, and the
+    # kind nobody traces back to the security fix that caused it.
+    #
+    # Proxy is carried over so `base` stays referenced (a bare
+    # &http.Transport{} fails to compile on the unused variable and
+    # proves nothing — first attempt landed INVALID). It also makes the
+    # mutation sharper: the Proxy assertion still passes, so the test has
+    # to catch this on the pooling fields rather than on the one thing a
+    # hand-rolled transport obviously loses.
+    ("webhook", "guarded transport drops the stdlib defaults", DIAL, CHAN_PKG,
+     "\tt := base.Clone()", "\tt := &http.Transport{Proxy: base.Proxy}",
+     "^(TestGuardedTransportKeepsTheStdlibDefaults)$", 1),
 
     # ---------------------------------------------------------------- crypto
     ("crypto", "short KEK accepted", SEAL, CRYPTO_PKG,
@@ -1692,15 +1759,40 @@ MUTATIONS = [
     # cloud metadata endpoint, so a notifier that can be pointed at it is
     # a credential-exfiltration primitive with an operator cookie as the
     # only cost. Private is the deliberate trade-off documented in
-    # refuseInternalIP: expressible in server.yaml, refused over HTTP.
-    ("channels", "the metadata endpoint is a valid webhook target", CHANNEL_DOC, EVENTS,
+    # RefuseInternalIP: expressible in server.yaml, refused over HTTP.
+    #
+    # The predicate now lives in package `channel` (the import direction
+    # makes it reachable from both the validator and the dialler), so
+    # these mutate the SHARED DEFINITION — which is the right call per
+    # this file's docstring, and it means each one breaks BOTH layers at
+    # once. Hence the test regex spans both: the write-time test and the
+    # send-time tests must each go red, and if only one does, one layer
+    # has stopped using the shared predicate.
+    ("channels", "the metadata endpoint is a valid webhook target", DIAL, EVENTS,
      "\tcase ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():",
      "\tcase false:",
      "^(TestValidateWebhookURLRefusesInternalTargets)$", 1),
 
-    ("channels", "an in-VPC address is accepted over HTTP", CHANNEL_DOC, EVENTS,
+    ("channels", "an in-VPC address is accepted over HTTP", DIAL, EVENTS,
      "\tcase ip.IsPrivate():", "\tcase false:",
      "^(TestValidateWebhookURLRefusesInternalTargets)$", 1),
+
+    # Same two mutations, asserted from the OTHER layer's test package.
+    # A pair rather than one entry with a wide regex: the harness runs
+    # one test package per entry, and these two packages are the two
+    # layers. If the send-time half ever stops calling RefuseInternalIP
+    # (reimplementing it locally, say), these go NOT CAUGHT while the
+    # pair above stays green — which is exactly the drift the shared
+    # predicate exists to prevent.
+    ("webhook", "metadata endpoint dialable at send time", DIAL, CHAN_PKG,
+     "\tcase ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():",
+     "\tcase false:",
+     "^(TestRefuseInternalIPClassifies)$", 1),
+
+    ("webhook", "loopback dialable at send time", DIAL, WH_PKG,
+     "\tcase ip.IsLoopback():", "\tcase false:",
+     "^(TestSendRefusesAHostnameThatResolvesInternally|TestSendToInternalAddressIsRefused|TestDefaultClientRefusesLoopback)$", 1),
+
 
     # ----------------------------------------------------------- deliveries
     # The delivery log and its retry button. The whole group is shaped by

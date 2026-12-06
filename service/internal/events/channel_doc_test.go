@@ -161,12 +161,18 @@ func TestValidateWebhookURLRefusesInternalTargets(t *testing.T) {
 	}
 
 	// A public address and a hostname are both accepted. The hostname
-	// case is the documented DNS-rebinding hole: a name that resolves
-	// to 169.254.169.254 passes this write-time check, and closing it
-	// needs the resolved-IP re-check in the send path (design §8.2,
-	// P5). Pinned as a test so the gap is a KNOWN one rather than a
-	// surprise, and so a future send-time check cannot be added while
-	// believing this one already covered it.
+	// case is deliberate and it is this layer's limit: a name that
+	// resolves to 169.254.169.254 passes here, because at write time
+	// there is nothing to inspect but a name. That is rebinding, and it
+	// is closed at SEND time by channel's guarded dialler — see
+	// TestSendRefusesAHostnameThatResolvesInternally in
+	// channel/webhook, which asserts this same acceptance before
+	// proving the send path refuses the connection.
+	//
+	// So this stays an acceptance rather than becoming a refusal. Make
+	// it strict here and the send-time test loses the thing it is
+	// contrasting against, and a hostname-only receiver — the normal
+	// case — stops being configurable.
 	for _, ok := range []string{
 		"https://receiver.example.com/hook",
 		"https://receiver.example.com:8443/hook",
