@@ -60,6 +60,28 @@ type Store interface {
 	// one is refused at the handler, not here.
 	DeleteChannel(ctx context.Context, name string) error
 
+	// GetRoutes reads the routing table. An ABSENT table is the normal
+	// state (every stack deployed before P1 has none) and comes back as
+	// a zero document with version 0, not an error — the caller cannot
+	// then mistake "no routes configured" for "the store is broken".
+	GetRoutes(ctx context.Context) (*RouteDocument, error)
+
+	// PutRoutes writes the routing table if expectVersion matches the
+	// stored version, returning false on a mismatch.
+	//
+	// Pass -1 to write unconditionally, which only the boot-time
+	// managed-route seeding does: it is the declared source of truth
+	// and has no read-modify-write to lose.
+	PutRoutes(ctx context.Context, doc *RouteDocument, expectVersion int) (bool, error)
+
+	// GetDefaults reads the fallback-channel config, absent → zero
+	// document, on the same terms as GetRoutes.
+	GetDefaults(ctx context.Context) (*DefaultsDocument, error)
+
+	// PutDefaults writes the fallback-channel config under the same
+	// optimistic-version rule as PutRoutes.
+	PutDefaults(ctx context.Context, doc *DefaultsDocument, expectVersion int) (bool, error)
+
 	// CooldownActive reports whether key is within its quiet period,
 	// and starts a new one if not.
 	//

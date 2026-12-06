@@ -22,6 +22,30 @@ type RouteSource interface {
 	Routes(ctx context.Context) ([]events.Route, error)
 }
 
+// RoutingSource supplies the full routing table — ordered rules plus
+// the default-channel fallback.
+//
+// An OPTIONAL extension of RouteSource rather than a replacement: the
+// registry implements both, and a source that only knows about
+// per-channel rules (the fixtures, and any future caller that genuinely
+// has no table) keeps working with no change in behaviour. The
+// type-assertion below is the whole adaptation.
+type RoutingSource interface {
+	Routing(ctx context.Context) (events.Routing, error)
+}
+
+// resolveRouting reads the table, preferring the richer source.
+func resolveRouting(ctx context.Context, routes RouteSource) (events.Routing, error) {
+	if rs, ok := routes.(RoutingSource); ok {
+		return rs.Routing(ctx)
+	}
+	rules, err := routes.Routes(ctx)
+	if err != nil {
+		return events.Routing{}, err
+	}
+	return events.Routing{Routes: rules}, nil
+}
+
 // IngestResponse is what a publisher gets back.
 //
 // The per-channel decisions are returned rather than just a status,
@@ -154,14 +178,14 @@ func EventsIngest(store events.Store, router *events.Router, routes RouteSource,
 		// trade. Errors warn.
 		ensureTenant(r.Context(), tenants, ev.Source, row, claims.bindProject(), receipt)
 
-		rules, err := routes.Routes(r.Context())
+		table, err := resolveRouting(r.Context(), routes)
 		if err != nil {
 			slog.Error("resolve routes failed", "eventId", ev.ID, "err", err)
 			http.Error(w, "resolve routes failed", http.StatusInternalServerError)
 			return
 		}
 
-		decisions, err := router.Route(r.Context(), &ev, rules, receipt)
+		decisions, err := router.RouteTable(r.Context(), &ev, table, receipt)
 		if err != nil {
 			slog.Error("routing failed", "eventId", ev.ID, "err", err)
 			http.Error(w, "routing failed", http.StatusInternalServerError)

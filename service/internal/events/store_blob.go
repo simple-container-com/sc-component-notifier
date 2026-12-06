@@ -33,6 +33,12 @@ const (
 	prefixChannels        = "channels/"
 	prefixCooldown        = "cooldown/"
 	keyTickLease          = "locks/delivery-tick.lock"
+
+	// Routing lives in two single documents rather than a prefix: see
+	// RouteDocument for why order — and therefore one object — is the
+	// requirement.
+	keyRoutes   = "routing/routes.json"
+	keyDefaults = "routing/defaults.json"
 )
 
 // Compile-time conformance. Cheap, and it means adding a method to
@@ -316,6 +322,81 @@ func (b *BlobStore) DeleteChannel(ctx context.Context, name string) error {
 		return fmt.Errorf("delete channel %q: %w", name, err)
 	}
 	return nil
+}
+
+// GetRoutes reads the routing table, absent → a zero document.
+//
+// Absence is NOT an error, and that is the whole back-compat story: a
+// stack deployed before routes existed has no such object, and every
+// caller here must read that as "no routes configured" rather than as a
+// broken store. The alternative — an error — would make the first boot
+// after an upgrade fail its ingest path.
+func (b *BlobStore) GetRoutes(ctx context.Context) (*RouteDocument, error) {
+	var doc RouteDocument
+	found, err := b.getJSON(ctx, b.key(keyRoutes), &doc)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &RouteDocument{}, nil
+	}
+	return &doc, nil
+}
+
+// PutRoutes writes the table under an optimistic version check.
+//
+// Not a conditional put at the storage layer: the version lives INSIDE
+// the document, so the check works identically on every backend
+// (including the ones with no conditional-write support) rather than
+// silently degrading to last-write-wins on some of them. The race
+// window is a read-then-write, which for a single-writer document
+// edited by a human in a SPA is the right trade — it catches the real
+// case, two operators with the page open, without inventing a lock.
+func (b *BlobStore) PutRoutes(ctx context.Context, doc *RouteDocument, expectVersion int) (bool, error) {
+	current, err := b.GetRoutes(ctx)
+	if err != nil {
+		// Fails CLOSED. An unreadable current version means the
+		// comparison cannot be made, and applying the write anyway would
+		// discard whatever is actually stored.
+		return false, err
+	}
+	if expectVersion >= 0 && current.Version != expectVersion {
+		return false, nil
+	}
+	// The new stamp is derived from what is STORED, never from the
+	// caller's copy — including on the unconditional path. A forced write
+	// that left the stamp where the caller happened to have it (0, for a
+	// freshly built document) would let a SPA reader holding the old
+	// version pass the optimistic check against a table already replaced.
+	doc.Version = current.Version + 1
+	return true, b.putJSON(ctx, b.key(keyRoutes), doc)
+}
+
+// GetDefaults reads the fallback config, absent → a zero document.
+func (b *BlobStore) GetDefaults(ctx context.Context) (*DefaultsDocument, error) {
+	var doc DefaultsDocument
+	found, err := b.getJSON(ctx, b.key(keyDefaults), &doc)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &DefaultsDocument{}, nil
+	}
+	return &doc, nil
+}
+
+// PutDefaults writes the fallback config under the same version rule as
+// PutRoutes.
+func (b *BlobStore) PutDefaults(ctx context.Context, doc *DefaultsDocument, expectVersion int) (bool, error) {
+	current, err := b.GetDefaults(ctx)
+	if err != nil {
+		return false, err
+	}
+	if expectVersion >= 0 && current.Version != expectVersion {
+		return false, nil
+	}
+	doc.Version = current.Version + 1
+	return true, b.putJSON(ctx, b.key(keyDefaults), doc)
 }
 
 type cooldownRecord struct {

@@ -19,6 +19,20 @@
 //	                                 says which, because an unset password is
 //	                                 otherwise indistinguishable from a typo.
 //	NOTIFIER_CHANNELS                JSON array of managed channel configs
+//	NOTIFIER_ROUTES                  JSON array of managed routing rules. Empty
+//	                                 or unset means no routes, which is
+//	                                 byte-identical to the pre-routes behaviour:
+//	                                 each channel's own filters decide. Nothing
+//	                                 secret belongs here — a route names
+//	                                 channels, and the channels own the
+//	                                 credentials.
+//	NOTIFIER_DEFAULTS                JSON {channel, minSeverity} naming the
+//	                                 channel that catches events no route
+//	                                 matched. UNSET and EMPTY differ: unset
+//	                                 leaves a UI-set fallback alone, an empty
+//	                                 object clears it. The floor defaults to
+//	                                 `error`, not `warning` — the catch-all is
+//	                                 the storm-prone destination.
 //	NOTIFIER_SELF_URL                this service's own public URL, for logs
 //	NOTIFIER_EVENT_TOKEN_TTL         lifetime of refreshed event tokens (default 4320h)
 //	NOTIFIER_EVENT_TOKENS_ISSUED_AFTER RFC3339; event tokens issued earlier are refused
@@ -311,17 +325,40 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Same bar as NOTIFIER_CHANNELS, and for the same reason: an operator
+	// who declared a route believes they configured where alerts go.
+	// Booting with a route silently dropped would produce the one failure
+	// mode this component exists to prevent.
+	managedRoutes, err := loadManagedRoutes()
+	if err != nil {
+		slog.Error("NOTIFIER_ROUTES is invalid", "err", err)
+		os.Exit(2)
+	}
+	managedDefaults, err := loadRoutingDefaults()
+	if err != nil {
+		slog.Error("NOTIFIER_DEFAULTS is invalid", "err", err)
+		os.Exit(2)
+	}
+
 	eventStore := events.NewBlobStore(objects, prefix)
 	tenantStore := tenant.NewBlobStore(objects, prefix)
 
 	reg := registry.New(registry.Config{
-		Store:   eventStore,
-		Sealer:  sealer,
-		Managed: managed,
-		Log:     slogLogger{},
+		Store:           eventStore,
+		Sealer:          sealer,
+		Managed:         managed,
+		ManagedRoutes:   managedRoutes,
+		ManagedDefaults: managedDefaults,
+		Log:             slogLogger{},
 	})
 	if err := reg.Seed(ctx); err != nil {
 		slog.Error("could not seed declarative channels", "err", err)
+		os.Exit(1)
+	}
+	// After Seed, because the routing seed's dangling-channel validation
+	// is only meaningful once the declared channels exist in the store.
+	if err := reg.SeedRouting(ctx); err != nil {
+		slog.Error("could not seed declarative routes", "err", err)
 		os.Exit(1)
 	}
 	reg.ReencryptCredentials(ctx)
@@ -448,6 +485,15 @@ func main() {
 		r.With(eventTokens.Admit).Post("/api/v1/events", api.EventsIngest(eventStore, router, reg, tenantStore, nil))
 		r.With(eventTokens.Admit).Post("/api/v1/events/token", eventTokens.Refresh())
 		r.Post("/api/v1/scheduler/delivery/tick", api.DeliveryTick(drainer, replicationTick))
+		// Routing. All five are operator-gated inside the handlers (see
+		// requireOperator): every publisher stack in the fleet holds a
+		// valid `event` token for this service, and the routing table
+		// names every channel and source filter the operator configured.
+		r.Get("/api/v1/routes", api.RoutesList(eventStore))
+		r.Put("/api/v1/routes", api.RoutesPut(eventStore, nil))
+		r.Post("/api/v1/routes/preview", api.RoutingPreview(reg))
+		r.Get("/api/v1/defaults", api.DefaultsGet(eventStore))
+		r.Put("/api/v1/defaults", api.DefaultsPut(eventStore, nil))
 	})
 
 	spaFS, err := fs.Sub(ui.BuildFS, "dist")
@@ -620,6 +666,129 @@ func mergeChannelSecrets(decoded []managedChannelJSON, secretsJSON string) error
 		decoded[i].Token = cred
 	}
 	return nil
+}
+
+// managedRouteJSON is the wire shape of one entry in NOTIFIER_ROUTES.
+// Field names match api.RouteConfig's JSON tags, because that is the
+// struct the plugin marshals.
+//
+// Enabled is a POINTER for the same reason it is one in api.RouteConfig:
+// an omitted `enabled` means true (a route an operator wrote is one they
+// want), and a plain bool cannot tell "omitted" from "false".
+type managedRouteJSON struct {
+	Name     string         `json:"name"`
+	Enabled  *bool          `json:"enabled"`
+	Match    routeMatchJSON `json:"match"`
+	Channels []string       `json:"channels"`
+	Stop     bool           `json:"stop"`
+	Cooldown string         `json:"cooldown"`
+}
+
+type routeMatchJSON struct {
+	MinSeverity string            `json:"minSeverity"`
+	MaxSeverity string            `json:"maxSeverity"`
+	Sources     []string          `json:"sources"`
+	Kinds       []string          `json:"kinds"`
+	Labels      map[string]string `json:"labels"`
+}
+
+// routingDefaultsJSON is the wire shape of NOTIFIER_DEFAULTS.
+type routingDefaultsJSON struct {
+	Channel     string `json:"channel"`
+	MinSeverity string `json:"minSeverity"`
+}
+
+// loadManagedRoutes parses NOTIFIER_ROUTES.
+//
+// Validated here even though the plugin already refused a bad route at
+// provision time, because the env var is also what an operator sets by
+// hand on a local smoke run — and because a route that reaches the store
+// unvalidated is one the SPA then refuses to save, which is a confusing
+// place to discover a typo.
+//
+// No credential resolution: a route names channels, and the channels own
+// the credentials. There is deliberately nothing secret in this variable.
+func loadManagedRoutes() ([]registry.ManagedRoute, error) {
+	raw := strings.TrimSpace(os.Getenv("NOTIFIER_ROUTES"))
+	if raw == "" {
+		return nil, nil
+	}
+
+	var decoded []managedRouteJSON
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("parse NOTIFIER_ROUTES as a JSON array: %w", err)
+	}
+
+	out := make([]registry.ManagedRoute, 0, len(decoded))
+	records := make([]events.RouteRecord, 0, len(decoded))
+	for i, r := range decoded {
+		if r.Name == "" {
+			return nil, fmt.Errorf("route #%d has no name", i)
+		}
+		enabled := r.Enabled == nil || *r.Enabled
+		out = append(out, registry.ManagedRoute{
+			Name:        r.Name,
+			Enabled:     enabled,
+			MinSeverity: r.Match.MinSeverity,
+			MaxSeverity: r.Match.MaxSeverity,
+			Sources:     r.Match.Sources,
+			Kinds:       r.Match.Kinds,
+			Labels:      r.Match.Labels,
+			Channels:    r.Channels,
+			Stop:        r.Stop,
+			Cooldown:    r.Cooldown,
+		})
+		records = append(records, events.RouteRecord{
+			Name:        r.Name,
+			Enabled:     enabled,
+			MinSeverity: r.Match.MinSeverity,
+			MaxSeverity: r.Match.MaxSeverity,
+			Sources:     r.Match.Sources,
+			Kinds:       r.Match.Kinds,
+			Labels:      r.Match.Labels,
+			Channels:    r.Channels,
+			Stop:        r.Stop,
+			Cooldown:    r.Cooldown,
+			Managed:     true,
+		})
+	}
+
+	defaults, err := loadRoutingDefaults()
+	if err != nil {
+		return nil, err
+	}
+	table := events.RoutingDefaults{}
+	if defaults != nil {
+		table = *defaults
+	}
+	// knownChannels is nil: the channel set is not yet readable at this
+	// point in the boot, and the plugin already made the dangling-channel
+	// check against the declared channels at provision time. The
+	// per-route rules are what this call is for.
+	if err := events.ValidateRouteTable(records, table, nil); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// loadRoutingDefaults parses NOTIFIER_DEFAULTS. A nil return means the
+// operator declared none, which the registry distinguishes from an empty
+// declaration: the former leaves a SPA-set fallback alone, the latter
+// would clear it.
+func loadRoutingDefaults() (*events.RoutingDefaults, error) {
+	raw := strings.TrimSpace(os.Getenv("NOTIFIER_DEFAULTS"))
+	if raw == "" {
+		return nil, nil
+	}
+	var decoded routingDefaultsJSON
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("parse NOTIFIER_DEFAULTS as a JSON object: %w", err)
+	}
+	d := events.RoutingDefaults{Channel: decoded.Channel, MinSeverity: decoded.MinSeverity}
+	if err := events.ValidateDefaults(d, nil); err != nil {
+		return nil, fmt.Errorf("NOTIFIER_DEFAULTS: %w", err)
+	}
+	return &d, nil
 }
 
 // eventTokenPolicyFromEnv reads NOTIFIER_EVENT_TOKEN_TTL (Go duration,

@@ -179,6 +179,16 @@ var componentDefaultsJSON = func() []byte {
 			// validated at PreProvision. See channelsJSON for why a
 			// bad channel fails the deploy instead of arriving here.
 			"NOTIFIER_CHANNELS": "$$sc:${resource:${name}.channels-json}",
+			// The operator's declarative routing table and fallback,
+			// rendered and validated at PreProvision against the channel
+			// names declared beside them. Empty means no routes, which is
+			// byte-identical to the behaviour before routing existed.
+			//
+			// Plain env, not secrets: a route names channels and match
+			// criteria, and the channels own the credentials. There is
+			// deliberately nothing secret in either value.
+			"NOTIFIER_ROUTES":   "$$sc:${resource:${name}.routes-json}",
+			"NOTIFIER_DEFAULTS": "$$sc:${resource:${name}.defaults-json}",
 			// Per-(source, subject, kind) quiet period. Passed through
 			// verbatim; the service parses it once at boot and exits 2
 			// naming the offending value.
@@ -408,6 +418,20 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// NOTIFIER_CHANNELS; channels an operator adds in the
 				// SPA live in storage and are unaffected.
 				"channels",
+				// The declarative routing table (decision D3's second
+				// half). Validated at PreProvision and rendered into
+				// NOTIFIER_ROUTES; routes an operator adds in the SPA
+				// live in storage and are unaffected. Absent means no
+				// routes, which is byte-identical to the behaviour
+				// before routing existed: each channel's own filters
+				// decide.
+				"routes",
+				// The channel that catches events no route matched,
+				// plus its own floor. Rendered into NOTIFIER_DEFAULTS.
+				// Absent and empty differ on the service side: absent
+				// leaves a SPA-set fallback alone, an empty block
+				// clears it.
+				"defaults",
 				// Quiet period per (source, subject, kind), so a
 				// flapping service cannot storm a channel.
 				"cooldown",
@@ -525,7 +549,7 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 		raw = map[string]any{}
 	}
 
-	tpl, summaries, err := preProvisionTpl(raw, resName, env)
+	tpl, summaries, routeSummaries, err := preProvisionTpl(raw, resName, env)
 	if err != nil {
 		return nil, err
 	}
@@ -546,6 +570,7 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 				tpl["storage-prefix"], tpl["cooldown"], tpl["event-token-ttl"],
 			))
 			logChannelSummaries(p.progress, resName, summaries)
+			logRouteSummaries(p.progress, resName, routeSummaries, tpl["defaults-json"])
 			return nil
 		},
 	)
@@ -554,7 +579,7 @@ func (p *notifierPlugin) PreProvision(stdctx context.Context, req *scpluginv1.Pr
 // preProvisionTpl derives every PreProvision tpl extension from the
 // operator's config. Pure, so the whole derivation is testable without
 // a Pulumi context.
-func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string, []notifier.ChannelSummary, error) {
+func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string, []notifier.ChannelSummary, []notifier.RouteSummary, error) {
 	channelsJSON, summaries, cErr := notifier.ChannelsEnvJSON(raw)
 	if cErr != nil {
 		// FAIL, loudly, here. A channel that cannot send is the one
@@ -562,24 +587,33 @@ func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string
 		// up, answer 202 to every event, and deliver nothing — which
 		// is indistinguishable from a quiet week. Provision time is the
 		// last moment an operator is still looking at the output.
-		return nil, nil, fmt.Errorf("notifier component %q has an invalid `channels` block: %w", resName, cErr)
+		return nil, nil, nil, fmt.Errorf("notifier component %q has an invalid `channels` block: %w", resName, cErr)
+	}
+
+	// Validated AFTER the channels, and against their names: a route to a
+	// channel that does not exist is the defect with the longest silence
+	// (green deploy, matching route, every delivery failing permanently),
+	// and it is only detectable with both blocks in hand.
+	routesJSON, defaultsJSON, routeSummaries, rErr := notifier.RoutingEnvJSON(raw, notifier.DeclaredChannelNames(raw))
+	if rErr != nil {
+		return nil, nil, nil, fmt.Errorf("notifier component %q has an invalid `routes`/`defaults` block: %w", resName, rErr)
 	}
 
 	redactedChannels, channelSecrets, sErr := notifier.SplitChannelSecrets(channelsJSON)
 	if sErr != nil {
-		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, sErr)
+		return nil, nil, nil, fmt.Errorf("notifier component %q: %w", resName, sErr)
 	}
 
 	// Validated here, not first at a publisher's ComputeProcess, and
 	// forwarded so refreshed tokens get the same lifetime as minted ones.
 	eventTTL, tErr := notifier.EventTokenTTLFromConfig(raw)
 	if tErr != nil {
-		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, tErr)
+		return nil, nil, nil, fmt.Errorf("notifier component %q: %w", resName, tErr)
 	}
 
 	previousKeysJSON, err := previousEncryptionKeysJSON(raw)
 	if err != nil {
-		return nil, nil, fmt.Errorf("notifier component %q: %w", resName, err)
+		return nil, nil, nil, fmt.Errorf("notifier component %q: %w", resName, err)
 	}
 
 	selfURL := notifier.SelfURLFromConfig(raw)
@@ -611,11 +645,13 @@ func preProvisionTpl(raw map[string]any, resName, env string) (map[string]string
 		"accept-legacy-tenant-key":      acceptLegacyTenantKey(raw),
 		"channels-json":                 redactedChannels,
 		"channel-secrets-json":          channelSecrets,
+		"routes-json":                   routesJSON,
+		"defaults-json":                 defaultsJSON,
 		"cooldown":                      notifier.CooldownFromConfig(raw),
 		"event-token-ttl":               eventTTL.String(),
 		"previous-encryption-keys-json": previousKeysJSON,
 	}
-	return tpl, summaries, nil
+	return tpl, summaries, routeSummaries, nil
 }
 
 func previousEncryptionKeysJSON(raw map[string]any) (string, error) {
@@ -675,6 +711,84 @@ func credentialDesc(form string) string {
 	default:
 		return "none"
 	}
+}
+
+// logRouteSummaries puts the configured routing table in the deploy log.
+//
+// "No routes" is a legal deploy and is the behaviour every notifier in
+// the fleet has today — each channel's own filters decide — so the log
+// says so explicitly rather than leaving the operator to infer it from
+// absence. There is nothing to redact: a route names channels, and the
+// channels own the credentials.
+//
+// A DISABLED route is logged too, and labelled. It is config an operator
+// wrote, it is visible in the SPA, and the one question it provokes
+// ("why did my rule not fire") is answered by one line here.
+func logRouteSummaries(progress *scPlugin.Publisher, resName string, summaries []notifier.RouteSummary, defaultsJSON string) {
+	if len(summaries) == 0 {
+		progress.Info("pre-provision", fmt.Sprintf(
+			"notifier %q declares no `routes:` — each channel's own filters decide, which is the behaviour before routing existed",
+			resName,
+		))
+	}
+	for _, s := range summaries {
+		state := "enabled"
+		if !s.Enabled {
+			state = "DISABLED"
+		}
+		progress.Info("pre-provision", fmt.Sprintf(
+			"notifier %q route %q (%s): severity=%s%s sources=%s kinds=%s labels=%s → %s%s%s",
+			resName, s.Name, state,
+			s.MinSeverity, maxSeverityDesc(s.MaxSeverity),
+			anyOr(s.Sources), anyOr(s.Kinds), anyOr(s.Labels),
+			strings.Join(s.Channels, ","), stopDesc(s.Stop), cooldownDesc(s.Cooldown),
+		))
+	}
+	switch {
+	case defaultsJSON == "":
+		// Absent and empty are different instructions to the service, so
+		// they get different log lines: this one changes nothing, the next
+		// one clears a fallback the operator may have set in the SPA.
+		progress.Info("pre-provision", fmt.Sprintf(
+			"notifier %q declares no `defaults:` — a fallback set in the SPA is left as it is", resName,
+		))
+	case defaultsJSON == "{}":
+		progress.Info("pre-provision", fmt.Sprintf(
+			"notifier %q declares an empty `defaults:` — any fallback channel set in the SPA is CLEARED, and unrouted events are dropped", resName,
+		))
+	default:
+		progress.Info("pre-provision", fmt.Sprintf(
+			"notifier %q fallback for unrouted events: %s", resName, defaultsJSON,
+		))
+	}
+}
+
+func maxSeverityDesc(max string) string {
+	if max == "" {
+		return "+"
+	}
+	return ".." + max
+}
+
+func anyOr(values []string) string {
+	if len(values) == 0 {
+		return "any"
+	}
+	return strings.Join(values, ",")
+}
+
+func stopDesc(stop bool) string {
+	if stop {
+		return " (stop)"
+	}
+	return ""
+}
+
+func cooldownDesc(cooldown string) string {
+	if cooldown == "" {
+		return ""
+	}
+	return " (cooldown " + cooldown + ")"
 }
 
 // Provision is a near-no-op by design: Path A dispatches the

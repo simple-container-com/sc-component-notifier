@@ -137,6 +137,24 @@ type NotifierConfig struct {
 	// looking healthy.
 	Channels []ChannelConfig `json:"channels,omitempty" yaml:"channels,omitempty"`
 
+	// Routes declaratively bootstraps the routing table — which events
+	// reach which channels, with fan-out and first-match-wins semantics
+	// the per-channel filters cannot express. MANAGED on the same terms
+	// as Channels: re-asserted every boot, read-only in the SPA.
+	//
+	// Optional, and omitting it is the status quo: with no routes the
+	// per-channel filters are synthesised into one route per channel and
+	// delivery is byte-identical to a notifier that never heard of
+	// routes.
+	Routes []RouteConfig `json:"routes,omitempty" yaml:"routes,omitempty"`
+
+	// Defaults names the channel that catches events no route matched.
+	//
+	// Optional and opt-in. See RoutingDefaults: the fleet's deployed
+	// notifiers have no such channel, so defaulting one on would change
+	// every stack's delivery behaviour at upgrade time.
+	Defaults *RoutingDefaults `json:"defaults,omitempty" yaml:"defaults,omitempty"`
+
 	// Ingress declares the service's public entry point. Routed via the
 	// parent's registrar (default: the `default: true` registrar in
 	// parent's resources.registrars:).
@@ -380,7 +398,24 @@ func (c *NotifierConfig) Validate() error {
 		}
 		seen[ch.Name] = struct{}{}
 	}
+	// Routes are validated against the channel set declared HERE, so a
+	// dangling reference is caught at config-read time. A route pointing
+	// at an SPA-created channel is not expressible in server.yaml by
+	// design: managed config cannot depend on mutable SPA state, or a
+	// channel deleted in the SPA would break the next deploy.
+	if err := ValidateRoutes(c.Routes, c.ResolvedDefaults(), seen); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ResolvedDefaults returns the declared routing defaults, or the zero
+// value (fallback disabled) when the block is omitted.
+func (c *NotifierConfig) ResolvedDefaults() RoutingDefaults {
+	if c.Defaults == nil {
+		return RoutingDefaults{}
+	}
+	return *c.Defaults
 }
 
 func (c *NotifierConfig) validateStorage() error {
