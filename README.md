@@ -467,9 +467,10 @@ no external services.
   `notify.simple-forge.com` and its operator login + tenants gate are
   smoked end to end.
 - `uses:` on a sibling **Component** (as opposed to a `client.yaml`
-  service) needs an `api` core change and is not in a release yet — see
-  `forge/docs/design/2026-11-23/component-uses-wiring/`. Until it lands,
-  only a deploying service can be a consumer.
+  service) landed in `simple-container-com/api` as #643 (merged
+  2026-11-25) — see
+  `forge/docs/design/2026-11-23/component-uses-wiring/`. Before that,
+  only a deploying service could be a consumer.
 - go-embedb is **shipped and live** on `notify.simple-forge.com`. It is
   no longer an operator action either: `USE_GOEMBEDB: "1"` and
   `GOEMBEDB_S3_BUCKET` are component defaults, the bucket derived from
@@ -480,7 +481,17 @@ no external services.
   job is a queue, that means dropped notifications.
 - **No publisher has sent a real event yet.** The tenants table reads
   `count: 0`; the end-to-end smoke (force a backup failure, assert the
-  Telegram message, assert the `Delivery` row) is still owed.
+  Telegram message, assert the `Delivery` row) is still owed. The
+  publishing *code* is no longer the gap: as of 2026-12-06
+  `sc-component-backup` publishes from both the Fargate callback
+  (`api/internal_run_complete.go`) and every watchdog tick
+  (`api/scheduler_tick.go`). What is owed is the live run. See
+  [PLAN.md](PLAN.md).
+- P1 (declarative routing table) and P2 (the operator dashboard —
+  channel CRUD, test-send, per-channel health, delivery retry) are
+  shipped and deployed; `notify.simple-forge.com` serves
+  `v2026.12.06-c41f0c1`. Next slices and their order are in
+  [PLAN.md](PLAN.md).
 - Service image Dockerhub publish gated on operator sign-off (CLAUDE.md
   "package publishing, registries or release pipelines" ratchet).
 
