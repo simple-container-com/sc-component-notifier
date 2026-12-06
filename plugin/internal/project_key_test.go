@@ -87,15 +87,15 @@ func TestTenantSigningKey_FallsBackToSigningKey(t *testing.T) {
 }
 
 func TestTenantSigningKey_NoResolverOrProject(t *testing.T) {
-	resolve := func(context.Context, string) (string, bool) { return "project-key", true }
-	if k, pp := TenantSigningKey(t.Context(), nil, "c", "app", masterKey); k != masterKey || pp {
-		t.Errorf("nil resolver: key=%q perProject=%v, want signingKey", k, pp)
+	resolve := func(context.Context, string) (string, bool, error) { return "project-key", true, nil }
+	if k, pp, err := TenantSigningKey(t.Context(), nil, "c", "app", masterKey); k != masterKey || pp || err != nil {
+		t.Errorf("nil resolver: key=%q perProject=%v err=%v, want signingKey", k, pp, err)
 	}
-	if k, pp := TenantSigningKey(t.Context(), resolve, "c", "", masterKey); k != masterKey || pp {
-		t.Errorf("empty project: key=%q perProject=%v, want signingKey", k, pp)
+	if k, pp, err := TenantSigningKey(t.Context(), resolve, "c", "", masterKey); k != masterKey || pp || err != nil {
+		t.Errorf("empty project: key=%q perProject=%v err=%v, want signingKey", k, pp, err)
 	}
-	if k, pp := TenantSigningKey(t.Context(), resolve, "c", "app", masterKey); k != "project-key" || !pp {
-		t.Errorf("resolved: key=%q perProject=%v, want the project key", k, pp)
+	if k, pp, err := TenantSigningKey(t.Context(), resolve, "c", "app", masterKey); k != "project-key" || !pp || err != nil {
+		t.Errorf("resolved: key=%q perProject=%v err=%v, want the project key", k, pp, err)
 	}
 	if NewSecretResolver(&scpluginv1.RequestHeader{}) != nil {
 		t.Error("no sccore_address must give a nil resolver")
@@ -105,11 +105,11 @@ func TestTenantSigningKey_NoResolverOrProject(t *testing.T) {
 func TestProcess_SignsConsumerTokensWithProjectKey(t *testing.T) {
 	RegisterTestingT(t)
 	const projectKey = "the-project-key-for-app-0123456789abcdef"
-	resolve := func(_ context.Context, ref string) (string, bool) {
+	resolve := func(_ context.Context, ref string) (string, bool, error) {
 		if ref == "my-notifier-project-key--app" {
-			return projectKey, true
+			return projectKey, true, nil
 		}
-		return "", false
+		return "", false, nil
 	}
 	c := newCollector("app--staging")
 	cfg := ProcessorConfig{Project: "app", ResolveSecret: resolve}
@@ -130,11 +130,11 @@ func TestProcess_SignsConsumerTokensWithProjectKey(t *testing.T) {
 func TestProcess_ConsumerWithoutSigningKey(t *testing.T) {
 	RegisterTestingT(t)
 	const projectKey = "the-project-key-for-app-0123456789abcdef"
-	resolve := func(_ context.Context, ref string) (string, bool) {
+	resolve := func(_ context.Context, ref string) (string, bool, error) {
 		if ref == "my-notifier-project-key--app" {
-			return projectKey, true
+			return projectKey, true, nil
 		}
-		return "", false
+		return "", false, nil
 	}
 	in := consumerInput("app--staging", "notify.example.com")
 	delete(in.Descriptor.Config.Config.(map[string]any), "signingKey")

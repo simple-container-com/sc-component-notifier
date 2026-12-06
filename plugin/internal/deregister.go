@@ -115,7 +115,13 @@ func deregisterOne(ctx context.Context, stack, project string, u *scpluginv1.Pre
 		return 0, errors.New("no consumer stack name on the request")
 	}
 	signingKey, _ := raw["signingKey"].(string)
-	signingKey, _ = TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)
+	signingKey, _, err := TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)
+	if err != nil {
+		// Unreadable is not absent. DeregisterUsed only WARNs on this, so the
+		// destroy still proceeds — but the operator is told the key could not
+		// be read, instead of being shown a DELETE rejected by the service.
+		return 0, err
+	}
 	if signingKey == "" {
 		return 0, errors.New("neither a project key nor signingKey is available for the component")
 	}
