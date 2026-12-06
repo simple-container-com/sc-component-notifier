@@ -6,6 +6,7 @@ package notifier
 import (
 	"context"
 	"net"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	scPlugin "github.com/simple-container-com/api/pkg/plugin"
 	scpluginv1 "github.com/simple-container-com/api/pkg/plugin/proto/v1"
 )
 
@@ -170,5 +172,29 @@ func TestProcess_UnreadableProjectKeyHardFails(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "operator must declare") {
 		t.Errorf("error still blames a missing signingKey setting: %v", err)
+	}
+}
+
+// Destroy is the other side: DeregisterUsed only ever WARNs, so an
+// unreadable key must not block a destroy — but it must still be SAID.
+// Swallowing it sends a DELETE signed with the master key and shows the
+// operator whatever the service answers, which is the wrong diagnosis.
+func TestResolveSecret_DeregisterSurfacesAnUnreadableKey(t *testing.T) {
+	noBackoff(t)
+	srv, calls := deregServer(t, http.StatusOK, 0)
+	core := &flakyCore{failN: 1 << 30, code: codes.Unavailable}
+	req := destroyReq(false, usedResource("my-comp", srv.URL, map[string]any{"signingKey": masterKey}))
+	req.Header.SccoreAddress = startCore(t, core)
+
+	pub := scPlugin.NewPublisher(0)
+	if err := PreDestroy(t.Context(), pub, req); err != nil {
+		t.Fatalf("an unreadable key must not fail the destroy: %v", err)
+	}
+	w := drain(pub, scpluginv1.LogSeverity_LOG_SEVERITY_WARN)
+	if len(w) != 1 || !strings.Contains(w[0], "could not read the project key") {
+		t.Errorf("warnings = %v, want one naming the unreadable project key", w)
+	}
+	if got := calls(); len(got) != 0 {
+		t.Errorf("calls = %+v, want none — a DELETE must not be signed after a failed read", got)
 	}
 }
