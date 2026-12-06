@@ -494,13 +494,39 @@ func main() {
 		r.Post("/api/v1/routes/preview", api.RoutingPreview(reg))
 		r.Get("/api/v1/defaults", api.DefaultsGet(eventStore))
 		r.Put("/api/v1/defaults", api.DefaultsPut(eventStore, nil))
+		// Channels. Operator-gated inside each handler, on the same
+		// Trap 19 grounds as routing: the list names every destination
+		// the notifier can reach. Probe and test are POST because each
+		// makes an outbound request — a GET would be prefetchable.
+		r.Get("/api/v1/channels", api.ChannelsList(reg))
+		r.Post("/api/v1/channels", api.ChannelsCreate(eventStore, reg, nil))
+		r.Put("/api/v1/channels/{name}", api.ChannelsUpdate(eventStore, reg, nil))
+		r.Delete("/api/v1/channels/{name}", api.ChannelsDelete(eventStore, reg))
+		r.Post("/api/v1/channels/{name}/probe", api.ChannelProbe(eventStore, reg))
+		r.Post("/api/v1/channels/{name}/test", api.ChannelTest(eventStore, reg, nil))
+		// Deliveries. Retry re-queues for the next scheduled drain
+		// rather than sending inline: the drain holds the single-flight
+		// tick lease, and a second sender without it is a duplicate
+		// alert. The delivery id is in the BODY, not the path: an id
+		// is "<eventID>|<channelName>" and the event id is
+		// publisher-supplied, so one containing a slash would make a
+		// path-parameter route 404 in production only.
+		r.Get("/api/v1/deliveries", api.DeliveriesList(eventStore))
+		r.Post("/api/v1/deliveries/retry", api.DeliveryRetry(eventStore, nil))
 	})
 
 	spaFS, err := fs.Sub(ui.BuildFS, "dist")
 	if err != nil {
 		slog.Warn("SPA dist not embedded (build not run?) — serving fallback", "err", err)
 	} else {
-		mux.Handle("/*", http.FileServer(http.FS(spaFS)))
+		// ui.Handler, not a bare http.FileServer: the SPA has a client
+		// side router now, so /channels and /deliveries are real URLs
+		// that do not exist in dist/. A file server 404s them, which
+		// means a page that works when clicked and breaks on reload —
+		// or on a link pasted into an incident channel. The fallback is
+		// narrow (GET/HEAD, no /api, extension-less paths only); see
+		// internal/ui/spa.go for why each exclusion is there.
+		mux.Handle("/*", ui.Handler(spaFS))
 	}
 
 	// Bridge through go-aws-lambda-sdk, the fleet pattern, rather than

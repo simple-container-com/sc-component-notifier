@@ -1,7 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { NavLink, Navigate, Route, Routes } from 'react-router-dom'
 import { api, describeError } from './api/client'
 import { Login } from './pages/Login'
 import { Tenants } from './pages/Tenants'
+import { Channels } from './pages/Channels'
+import { Routing } from './pages/Routing'
+import { Defaults } from './pages/Defaults'
+import { Deliveries } from './pages/Deliveries'
+
+// The pages, in the order an operator works through them: what can be
+// reached, what decides where things go, what actually happened.
+const NAV = [
+  { to: '/channels', label: 'Channels' },
+  { to: '/routing', label: 'Routing' },
+  { to: '/defaults', label: 'Fallback' },
+  { to: '/deliveries', label: 'Deliveries' },
+  { to: '/tenants', label: 'Tenants' },
+] as const
 
 export function App() {
   // The probe is unauthenticated on the Go side precisely so this can
@@ -21,13 +36,18 @@ export function App() {
       </p>
     )
   }
+  // Rendered WITHOUT a redirect, so the URL survives the sign-in: an
+  // operator who followed a link to /deliveries and had to log in lands
+  // on /deliveries, not on the first page with the link lost. Every
+  // route below is operator-gated server-side regardless — the session
+  // check here only decides what to render.
   if (!session.data?.authenticated) return <Login session={session.data!} />
 
   return (
     <main
       style={{
         fontFamily: 'system-ui, sans-serif',
-        maxWidth: 900,
+        maxWidth: 1100,
         margin: '2rem auto',
         padding: '0 1rem',
       }}
@@ -36,7 +56,7 @@ export function App() {
         style={{
           borderBottom: '1px solid #ddd',
           paddingBottom: '0.5rem',
-          marginBottom: '1.5rem',
+          marginBottom: '1rem',
           display: 'flex',
           alignItems: 'baseline',
           gap: '0.75rem',
@@ -76,7 +96,65 @@ export function App() {
           Sign out
         </button>
       </header>
-      <Tenants />
+
+      <nav
+        style={{
+          display: 'flex',
+          gap: '0.25rem',
+          borderBottom: '1px solid #ddd',
+          marginBottom: '1.5rem',
+        }}
+      >
+        {NAV.map((item) => (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            style={({ isActive }) => ({
+              padding: '0.5rem 0.9rem',
+              textDecoration: 'none',
+              color: isActive ? '#111' : '#666',
+              borderBottom: isActive ? '2px solid #333' : '2px solid transparent',
+              marginBottom: -1,
+              fontWeight: isActive ? 600 : 400,
+            })}
+          >
+            {item.label}
+          </NavLink>
+        ))}
+      </nav>
+
+      <Routes>
+        <Route path="/channels" element={<Channels />} />
+        <Route path="/routing" element={<Routing />} />
+        <Route path="/defaults" element={<Defaults />} />
+        <Route path="/deliveries" element={<Deliveries />} />
+        <Route path="/tenants" element={<Tenants />} />
+        {/*
+          Channels is the landing page, not Tenants: a notifier with no
+          reachable channel delivers nothing, so it is the first thing
+          worth seeing. `replace` keeps the empty entry out of the back
+          button.
+        */}
+        <Route path="/" element={<Navigate to="/channels" replace />} />
+        {/*
+          An unknown path renders the SPA, so it has to say something.
+          The server already serves index.html for any extension-less
+          path it does not have (see internal/ui/spa.go) — which is what
+          makes a deep link work at all, and also means a typo'd URL
+          arrives here rather than 404ing.
+        */}
+        <Route
+          path="*"
+          element={
+            <div>
+              <h2>No such page</h2>
+              <p style={{ color: '#666' }}>
+                That URL is not one of this dashboard's pages. Pick one above.
+              </p>
+            </div>
+          }
+        />
+      </Routes>
     </main>
   )
 }

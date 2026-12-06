@@ -31,6 +31,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -114,10 +115,37 @@ func TestBinaryReportsItsBuildOnHealthzAndSession(t *testing.T) {
 	if got, _ := alias["version"].(string); got != wantVersion {
 		t.Fatalf("GET /health reported version %q, want %q: Cloud Run answers /healthz itself on *.run.app, so /health is the only reachable probe there", got, wantVersion)
 	}
-	if resp, err := client.Get(base + "/healthy"); err == nil {
+	// Negative control for the two assertions above: the version
+	// document must be served on /healthz and /health and NOWHERE else,
+	// so that "the version is right" cannot be an artifact of every path
+	// answering the same body.
+	//
+	// This used to assert "an unknown path does not return 200", which
+	// stopped being true when the SPA grew a client-side router: /healthy
+	// is extension-less, outside /api/, and absent from dist/, so
+	// ui.Handler now answers it with the SPA shell and a 200 on purpose
+	// (that is what makes a deep link survive a reload — see
+	// internal/ui/spa.go). The status code is therefore no longer the
+	// discriminator; the BODY is. Asserting on the body is also the
+	// stronger control, because it would still fail if some future
+	// middleware started attaching the build stamp to every response.
+	if resp, err := client.Get(base + "/healthy"); err != nil {
+		t.Fatalf("GET /healthy: %v", err)
+	} else {
+		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			t.Fatalf("GET /healthy returned 200: the /health assertion above would pass for any path")
+		if readErr != nil {
+			t.Fatalf("read /healthy body: %v", readErr)
+		}
+		var decoded map[string]any
+		// Not JSON at all is the expected outcome (the SPA shell is
+		// HTML). JSON that happens to carry a version is the failure.
+		if json.Unmarshal(body, &decoded) == nil {
+			if got, ok := decoded["version"].(string); ok {
+				t.Fatalf("GET /healthy reported version %q: the /health assertion above would "+
+					"pass for any path, so it proves nothing about where the build stamp is wired",
+					got)
+			}
 		}
 	}
 

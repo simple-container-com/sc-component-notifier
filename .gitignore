@@ -25,13 +25,35 @@
 /service/internal/ui/node_modules/
 /service/internal/ui/tsconfig.tsbuildinfo
 
-# A LOCAL `npm run build:prod` writes a real bundle here. It must not be
-# committed while the Dockerfile still has a Node stage: the deployed UI
-# comes from that stage, so a committed bundle would be a second source
-# of truth that nothing rebuilds and nobody serves. Only the placeholder
-# dist/index.html is tracked (see the long note above). Building locally
-# is still the way to typecheck the SPA before pushing — the Docker build
-# is where a TS error would otherwise surface, eight minutes in.
+# A LOCAL `npm run build:prod` writes a real bundle into dist/assets/,
+# and it must not be committed: the deployed UI comes from the
+# Dockerfile's Node stage, so a committed bundle would be a second
+# source of truth that nothing rebuilds and nobody serves. Only the
+# placeholder dist/index.html is tracked (see the note below). Building
+# locally is still the way to typecheck the SPA before pushing — the
+# Docker build is where a TS error would otherwise surface, eight
+# minutes in.
+#
+# Collapsing this to observatory's arrangement (commit the real bundle,
+# drop the Node stage) was scheduled for this slice — "when the SPA
+# grows past the one Tenants page" — and the answer, now that it has, is
+# NO. Keeping the Node stage:
+#
+#   - A committed bundle is a build artifact in review. Every SPA change
+#     would show as a ~400KB minified diff nobody can read, and the
+#     reviewable part (the .tsx) would sit underneath it.
+#   - It can go stale silently. A source edit committed without a
+#     rebuild deploys the OLD UI against the NEW API, and the symptom is
+#     a dashboard that is subtly wrong rather than a build that fails.
+#     Nothing in CI would catch it: the Go tests do not read dist/.
+#   - The Node stage is already paid for. It is cached by layer, it runs
+#     in the same `docker build` that CI's `image` job already does on
+#     every PR, and it is the thing that makes a TS error a red PR.
+#
+# What observatory buys by committing the bundle is a build that needs
+# no Node — worth having only if a Go-only build had to produce a
+# working UI, and here it does not: the image build is the only producer
+# of a deployable artifact.
 /service/internal/ui/dist/assets/
 
 # NOTE: internal/ui/dist/ is deliberately NOT ignored. The Go binary
@@ -46,12 +68,13 @@
 # index.html: service/Dockerfile still builds the SPA in a Node stage
 # and overwrites dist/ with the result. So the deployed UI comes from
 # the Dockerfile, and the committed file exists only to let the Go
-# toolchain compile outside Docker.
+# toolchain compile outside Docker. Do not read the committed dist as
+# what production serves.
 #
-# Collapse this to observatory's arrangement (commit the real bundle,
-# drop the Node stage) when the SPA is worth building — i.e. at slice 3,
-# when it grows past the one Tenants page. Until then, do not read the
-# committed dist as what production serves.
+# NOTE for anyone running the Go tests: internal/ui/spa_test.go does NOT
+# read this directory. It builds its own fstest.MapFS, so the SPA
+# fallback is tested against a known tree rather than against whatever
+# the last local `npm run build` happened to leave here.
 
 # Editor
 .vscode/

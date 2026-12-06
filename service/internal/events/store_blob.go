@@ -214,7 +214,14 @@ func (b *BlobStore) ListDue(ctx context.Context, _ time.Time, limit int) ([]*Del
 
 // ListDeliveries returns recent rows from both prefixes, newest first.
 func (b *BlobStore) ListDeliveries(ctx context.Context, limit int) ([]*Delivery, error) {
-	out := make([]*Delivery, 0, limit)
+	// Keyed by ID rather than appended blind, because a row CAN exist
+	// under both prefixes: PutDelivery and RequeueDelivery each write
+	// the new prefix before deleting the old one, so a crash between
+	// the two leaves a duplicate listing. That is the deliberate
+	// trade-off (a duplicate beats a lost row) but the SPA must not
+	// render the same delivery twice, so the duplicate is resolved
+	// here, at the one read that a human looks at.
+	byID := make(map[string]*Delivery, limit)
 	for _, p := range []string{prefixDeliveryPending, prefixDeliveryDone} {
 		objs, err := b.st.List(ctx, b.key(p))
 		if err != nil {
@@ -226,14 +233,74 @@ func (b *BlobStore) ListDeliveries(ctx context.Context, limit int) ([]*Delivery,
 			if err != nil || !found {
 				continue
 			}
-			out = append(out, &d)
+			row := d
+			prev, dup := byID[row.ID]
+			if !dup || newerDelivery(&row, prev) {
+				byID[row.ID] = &row
+			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	out := make([]*Delivery, 0, len(byID))
+	for _, d := range byID {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		// A deterministic tie-break, so two rows created in the same
+		// instant (one event fanned out to two channels) do not swap
+		// places between page loads.
+		return out[i].ID < out[j].ID
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// newerDelivery reports whether a is the more recent of two copies of
+// the same row found under different prefixes.
+//
+// Both writers put the NEW copy down first, so "newer" is decided by
+// which transition was in flight:
+//
+//   - A requeue wrote pending/ first and sets RequeuedAt, which nothing
+//     ever clears. So if exactly one copy has it, that copy is newer.
+//   - Otherwise the in-flight transition was a give-up or a success,
+//     which wrote done/ first. So the terminal copy is newer.
+func newerDelivery(a, b *Delivery) bool {
+	if (a.RequeuedAt != nil) != (b.RequeuedAt != nil) {
+		return a.RequeuedAt != nil
+	}
+	return a.Done() && !b.Done()
+}
+
+// RequeueDelivery relocates a row from done/ back into pending/.
+//
+// pending/ is written FIRST, then done/ is deleted, which is the same
+// ordering rule PutDelivery uses in the opposite direction and for the
+// same reason: a crash between the two must leave the row listed twice
+// rather than not at all. A duplicate listing is harmless (ListDue and
+// ListDeliveries both re-read the row and ListDue re-checks Done()); a
+// lost row is a notification nobody will ever see again.
+func (b *BlobStore) RequeueDelivery(ctx context.Context, d *Delivery) error {
+	if d.Done() {
+		// The caller must reset the terminal fields (Delivery.Requeue).
+		// Writing a Done() row into pending/ would produce a row the
+		// drain skips forever while the SPA shows it as queued.
+		return fmt.Errorf("delivery %s is still terminal; call Requeue before storing it as pending", d.ID)
+	}
+	if err := b.putJSON(ctx, b.pendingKey(d.ID), d); err != nil {
+		return err
+	}
+	if err := b.st.Delete(ctx, b.doneKey(d.ID)); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Logged by the caller, not fatal here: the row is already
+		// queued, and a leftover done/ copy is a duplicate LISTING in
+		// the SPA, not a duplicate delivery.
+		return fmt.Errorf("requeue delivery %s: pending copy written but the terminal copy remains: %w", d.ID, err)
+	}
+	return nil
 }
 
 func (b *BlobStore) channelKey(name string) string {
