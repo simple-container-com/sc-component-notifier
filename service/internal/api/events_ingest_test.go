@@ -52,6 +52,26 @@ func oneChannel() stubRoutes {
 	return stubRoutes{routes: []events.Route{{Channel: "ops", Enabled: true}}}
 }
 
+// stubRouting satisfies the richer RoutingSource, which is the branch
+// resolveRouting takes in PRODUCTION: *registry.Registry implements it,
+// so the plain-RouteSource path above is only reached by a source that
+// genuinely has no table. Both error paths need a test, or the one that
+// actually runs in the Lambda is the untested one.
+type stubRouting struct {
+	table events.Routing
+	err   error
+}
+
+func (s stubRouting) Routes(context.Context) ([]events.Route, error) {
+	// Never consulted while the type assertion succeeds. Returning a
+	// sentinel error rather than the table makes a regression that drops
+	// the RoutingSource branch fail loudly instead of quietly degrading
+	// to per-channel rules.
+	return nil, errors.New("stubRouting.Routes must not be called: RoutingSource is the richer source")
+}
+
+func (s stubRouting) Routing(context.Context) (events.Routing, error) { return s.table, s.err }
+
 type ingestFixture struct {
 	store   events.Store
 	routes  RouteSource
@@ -275,6 +295,36 @@ func TestEventsIngest_UnreadableRoutesIsAnError(t *testing.T) {
 
 	rr := f.post(t, "event", "my-backup", validEvent())
 	Expect(rr.Code).To(Equal(http.StatusInternalServerError))
+}
+
+// The same invariant on the branch production actually takes. Worth its
+// own test rather than a second case in the one above: the table read
+// and the per-channel read are different calls on different interfaces,
+// and the one the Lambda runs is this one.
+func TestEventsIngest_UnreadableRoutingTableIsAnError(t *testing.T) {
+	RegisterTestingT(t)
+	f := newIngestFixture(t, nil, stubRouting{err: errors.New("storage unavailable")})
+
+	rr := f.post(t, "event", "my-backup", validEvent())
+	Expect(rr.Code).To(Equal(http.StatusInternalServerError))
+}
+
+// And the richer source WINS when both are available, so a configured
+// `defaults:` fallback is not silently ignored in favour of per-channel
+// rules. stubRouting.Routes returns an error precisely so this fails
+// rather than degrades.
+func TestEventsIngest_PrefersTheRoutingTableOverPerChannelRules(t *testing.T) {
+	RegisterTestingT(t)
+	f := newIngestFixture(t, nil, stubRouting{table: events.Routing{
+		Defaults: events.RoutingDefaults{Channel: "catch-all", MinSeverity: channel.SeverityInfo},
+	}})
+
+	rr := f.post(t, "event", "my-backup", validEvent())
+	Expect(rr.Code).To(Equal(http.StatusAccepted))
+
+	rows := f.deliveries(t)
+	Expect(rows).To(HaveLen(1))
+	Expect(rows[0].Channel).To(Equal("catch-all"))
 }
 
 // `at` is optional, but the row must never carry a zero time: a

@@ -152,6 +152,10 @@ PLG_PROJKEY = "plugin/internal/project_key.go"
 PLG_DEREG = "plugin/internal/deregister.go"
 PLG_COMPUTE = "plugin/internal/compute.go"
 PLG_MAIN = "plugin/cmd/sc-component-notifier/main.go"
+ROUTING_DOC = "service/internal/events/routing_doc.go"
+REG_ROUTING = "service/internal/registry/routing.go"
+API_ROUTES = "service/internal/api/routes.go"
+PLG_ROUTES = "plugin/internal/routes_cfg.go"
 
 # (group, name, file, test-package, find, replace, test-regex, occurrences)
 MUTATIONS = [
@@ -193,8 +197,13 @@ MUTATIONS = [
      'key := CooldownKey(ev.Source, "", ev.Kind)',
      "TestCooldownSuppressesFlapButNotSiblings", 1),
 
+    # The guard moved in the P1 routing slice: `matched` became
+    # eval.Targets, since the evaluator now decides the target set and
+    # RouteTable only acts on it. Same invariant either way — a fully
+    # filtered event must not start the cooldown, or one dropped event
+    # suppresses the next real one for 15m.
     ("events", "cooldown evaluated BEFORE the gates", ROUTER, EVENTS,
-     "if len(matched) == 0 {\n\t\treturn decisions, nil\n\t}",
+     "if len(eval.Targets) == 0 {\n\t\treturn decisions, nil\n\t}",
      "if false {\n\t\treturn decisions, nil\n\t}",
      "TestFullyFilteredEventDoesNotStartCooldown", 1),
 
@@ -519,10 +528,28 @@ MUTATIONS = [
      "\t\tif dup {", "\t\tif dup && false {",
      "TestEventsIngest_DuplicateIsAcceptedButNotRouted", 1),
 
+    # The read moved into resolveRouting in the P1 routing slice, and
+    # split in two: the plain RouteSource path (below) and the richer
+    # RoutingSource path (next entry), which is the one production takes.
+    # Both need a guard — an unreadable table swallowed here is a 202
+    # with nothing delivered, a notifier reporting success.
     ("ingest", "unreadable routes treated as an empty table", INGEST, API_PKG,
-     "\t\trules, err := routes.Routes(r.Context())\n\t\tif err != nil {",
-     "\t\trules, err := routes.Routes(r.Context())\n\t\tif err != nil && false {",
+     "\trules, err := routes.Routes(ctx)\n\tif err != nil {",
+     "\trules, err := routes.Routes(ctx)\n\tif err != nil && false {",
      "TestEventsIngest_UnreadableRoutesIsAnError", 1),
+
+    ("ingest", "unreadable routing table treated as an empty table", INGEST, API_PKG,
+     "\tif rs, ok := routes.(RoutingSource); ok {\n\t\treturn rs.Routing(ctx)\n\t}\n",
+     "\tif rs, ok := routes.(RoutingSource); ok {\n\t\ttable, _ := rs.Routing(ctx)\n\t\treturn table, nil\n\t}\n",
+     "TestEventsIngest_UnreadableRoutingTableIsAnError", 1),
+
+    # And the richer source must WIN. Degrading to per-channel rules
+    # would ignore a configured `defaults:` fallback — config the
+    # operator wrote, silently not in force.
+    ("ingest", "per-channel rules win over the routing table", INGEST, API_PKG,
+     "\tif rs, ok := routes.(RoutingSource); ok {",
+     "\tif rs, ok := routes.(RoutingSource); ok && false {",
+     "TestEventsIngest_PrefersTheRoutingTableOverPerChannelRules", 1),
 
     ("ingest", "event time left zero", INGEST, API_PKG,
      "\t\tif ev.At.IsZero() {", "\t\tif false {",
@@ -1304,6 +1331,187 @@ MUTATIONS = [
      "\t_, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
      "TestProcess_SignsConsumerTokensWithProjectKey", 1),
 
+    # ---------------------------------------------------------------- routes
+    # P1's guards. The group's centre of gravity is the DoD: with no
+    # routes and no defaults configured, behaviour must stay what it was
+    # before routing existed. Several entries below mutate a default or a
+    # gate in the direction that would make an unconfigured notifier
+    # start delivering (or stop delivering) something.
+
+    ("routes", "fallback floor error -> warning", ROUTER, EVENTS,
+     "const DefaultFallbackMinSeverity = channel.SeverityError",
+     "const DefaultFallbackMinSeverity = channel.SeverityWarning",
+     "^(TestDefaultChannelHasItsOwnFloor)$", 1),
+
+    ("routes", "severity ceiling ignored", ROUTER, EVENTS,
+     "\tif r.MaxSeverity != \"\" && channel.SeverityRank(ev.Severity) > channel.SeverityRank(r.MaxSeverity) {",
+     "\tif false {",
+     "^(TestSeverityCeiling)$", 1),
+
+    ("routes", "absent label passes the gate", ROUTER, EVENTS,
+     "\t\tif !ok {\n\t\t\treturn false, fmt.Sprintf(\"label %q required by %s is absent from the event\", k, r.describe())\n\t\t}\n",
+     "\t\tif !ok {\n\t\t\tcontinue\n\t\t}\n",
+     "^(TestLabelMatching)$", 1),
+
+    ("routes", "label reason iterated in map order", ROUTER, EVENTS,
+     "\tfor _, k := range sortedKeys(r.Labels) {",
+     "\tfor k := range r.Labels {",
+     "^(TestLabelReasonIsDeterministic)$", 1),
+
+    ("routes", "stop does not end evaluation", ROUTER, EVENTS,
+     "\t\tif rt.Stop {\n\t\t\tbreak\n\t\t}\n", "\t\tif false {\n\t\t\tbreak\n\t\t}\n",
+     "^(TestStopEndsEvaluation)$", 1),
+
+    ("routes", "overlapping routes deliver twice", ROUTER, EVENTS,
+     "\t\t\tif _, dup := claimed[c]; dup {\n\t\t\t\tcontinue\n\t\t\t}\n",
+     "\t\t\tif false {\n\t\t\t\tcontinue\n\t\t\t}\n",
+     "^(TestOverlappingRoutesDeliverOncePerChannel)$", 1),
+
+    # The fallback firing when something DID match is the storm this
+    # component exists to prevent: every routed event would also reach
+    # the catch-all.
+    ("routes", "fallback fires even when a route matched", ROUTER, EVENTS,
+     "\tif !eval.Matched && table.Defaults.Configured() {",
+     "\tif table.Defaults.Configured() {",
+     "^(TestDefaultChannelOnlyWhenNothingMatched)$", 1),
+
+    ("routes", "last cooldown override wins", ROUTER, EVENTS,
+     "\t\tif rt.Cooldown != nil && eval.Cooldown == nil {",
+     "\t\tif rt.Cooldown != nil {",
+     "^(TestRouteCooldownOverrideFirstMatchWins)$", 1),
+
+    # The optimistic-concurrency pair. A stale write accepted here is a
+    # lost update: the SPA's save silently discards a table the operator
+    # (or a concurrent boot) already replaced.
+    ("routes", "stale route write accepted", BLOB, EVENTS,
+     "\tif expectVersion >= 0 && current.Version != expectVersion {\n\t\treturn false, nil\n\t}\n\t// The new stamp is derived from what is STORED",
+     "\tif false {\n\t\treturn false, nil\n\t}\n\t// The new stamp is derived from what is STORED",
+     "^(TestPutRoutesRefusesStaleVersion)$", 1),
+
+    ("routes", "version stamped from the caller's copy", BLOB, EVENTS,
+     "\tdoc.Version = current.Version + 1\n\treturn true, b.putJSON(ctx, b.key(keyRoutes), doc)",
+     "\tdoc.Version++\n\treturn true, b.putJSON(ctx, b.key(keyRoutes), doc)",
+     "^(TestPutRoutesUnconditional|TestPutRoutesStampsVersion)$", 1),
+
+    ("routes", "reserved -legacy suffix allowed", ROUTING_DOC, EVENTS,
+     "strings.HasSuffix(r.Name, LegacyRouteSuffix)", "false",
+     "^(TestRouteRecordValidate)$", 1),
+
+    ("routes", "dangling channel reference allowed", ROUTING_DOC, EVENTS,
+     "\t\t\tif _, ok := knownChannels[c]; !ok {",
+     "\t\t\tif false {",
+     "^(TestValidateRouteTableCrossRuleInvariants)$", 1),
+
+    ("routes", "duplicate route names allowed", ROUTING_DOC, EVENTS,
+     "\t\tif _, dup := seen[r.Name]; dup {",
+     "\t\tif false {",
+     "^(TestValidateRouteTableCrossRuleInvariants)$", 1),
+
+    ("routes", "floor with no fallback channel accepted", ROUTING_DOC, EVENTS,
+     "\t\tif d.MinSeverity != \"\" {", "\t\tif false {",
+     "^(TestValidateDefaults)$", 1),
+
+    # Registry: the managed-vs-SPA ownership rules. A declaration that
+    # does not win is config an operator wrote that the service ignores.
+    ("routes", "declarative routes do not come first", REG_ROUTING, REG_PKG,
+     "\tfor _, rec := range spa {\n\t\tif _, taken := declared[rec.Name]; taken {\n\t\t\tcontinue\n\t\t}\n\t\tnext = append(next, rec)\n\t}\n",
+     "\tnext = append(spa, next...)\n\tfor _, rec := range spa {\n\t\tif _, taken := declared[rec.Name]; taken {\n\t\t\tcontinue\n\t\t}\n\t}\n",
+     "^(TestSeedRoutingPutsManagedRulesFirst)$", 1),
+
+    ("routes", "unchanged table rewritten on every boot", REG_ROUTING, REG_PKG,
+     "\tif routingUnchanged(doc.Routes, next) {", "\tif false {",
+     "^(TestSeedRoutingSkipsTheWriteWhenUnchanged)$", 1),
+
+    ("routes", "an SPA-set fallback is cleared when none is declared", REG_ROUTING, REG_PKG,
+     "\t\tif !doc.Managed || (doc.Channel == \"\" && doc.MinSeverity == \"\") {",
+     "\t\tif doc.Channel == \"\" && doc.MinSeverity == \"\" {",
+     "^(TestSeedDefaultsLeavesAnSPASetFallbackAlone)$", 1),
+
+    ("routes", "an unevaluable route is evaluated anyway", REG_ROUTING, REG_PKG,
+     "\t\t\tr.log.Errorf(\"route %q is not evaluable and is skipped: %v\", rec.Name, err)\n\t\t\tcontinue\n",
+     "\t\t\tr.log.Errorf(\"route %q is not evaluable and is skipped: %v\", rec.Name, err)\n",
+     "^(TestRoutingDropsAnUnevaluableRuleLoudly)$", 1),
+
+    ("routes", "legacy rules are not flagged legacy", REG_ROUTING, REG_PKG,
+     "\t\trt.Legacy = true\n", "\t\trt.Legacy = false\n",
+     "^(TestRoutingWithNothingConfiguredIsChannelsOnly)$", 1),
+
+    # Trap 19: validity is not authorization. Every publisher stack in
+    # the fleet holds a valid `event` token for this service, and the
+    # routing table names every channel and source filter configured.
+    # All FIVE guards at once, deliberately: the test asserts 401 on every
+    # routing endpoint, so one entry covering the whole surface is a
+    # stronger claim than five entries each proving one line.
+    ("routes", "routing endpoints readable by any valid token", API_ROUTES, API_PKG,
+     "\t\tif !requireOperator(w, r) {\n\t\t\treturn\n\t\t}\n",
+     "\t\tif false {\n\t\t\treturn\n\t\t}\n",
+     "^(TestRoutingEndpointsRequireAnOperatorToken)$", 5),
+
+    ("routes", "managed route editable from the SPA", API_ROUTES, API_PKG,
+     "\t\t\tif _, isManaged := managed[rec.Name]; isManaged {",
+     "\t\t\tif false {",
+     "^(TestRoutesPutRefusesToEditAManagedRoute)$", 1),
+
+    ("routes", "managed fallback editable from the SPA", API_ROUTES, API_PKG,
+     "\t\tif current.Managed {\n\t\t\twriteErr(w, http.StatusConflict, \"the default channel is declared in server.yaml",
+     "\t\tif current.Managed && false {\n\t\t\twriteErr(w, http.StatusConflict, \"the default channel is declared in server.yaml",
+     "^(TestDefaultsPutRefusesAManagedFallback)$", 1),
+
+    # Plugin: the provision-time gate. A route that reaches the service
+    # unvalidated is a green deploy whose alerts go nowhere.
+    ("routes", "plugin accepts a dangling channel reference", PLG_MAIN, PLG_CMD_PKG,
+     "notifier.RoutingEnvJSON(raw, notifier.DeclaredChannelNames(raw))",
+     "notifier.RoutingEnvJSON(raw, nil)",
+     "^(TestPreProvisionTpl_RefusesABadRoute)$", 1),
+
+    # `|| true` and `&& false` rather than a bare `false` throughout this
+    # group: a replacement that makes the guarded variable unused does not
+    # build, and the harness then reports INVALID — a mutation that
+    # proved nothing, not a passing guard.
+    ("routes", "plugin renders an empty defaults block as {}", PLG_ROUTES, PLUGIN_PKG,
+     "\tif declared {", "\tif declared || true {",
+     "^(TestNoRoutesIsTheUnchangedBehaviour|TestDefaultsRenderAbsentDeclaredAndCleared)$", 1),
+
+    # Named for what the mutation actually produces: json.Marshal of a nil
+    # slice is `null`, not `[]`, which the service's loader would then
+    # decode to an empty table — the same end state by luck, through a
+    # value no operator wrote. The DoD is an EMPTY env value.
+    ("routes", "plugin renders an undeclared route table as null", PLG_ROUTES, PLUGIN_PKG,
+     "\tif len(routes) > 0 {", "\tif true {",
+     "^(TestNoRoutesIsTheUnchangedBehaviour)$", 1),
+
+    ("routes", "plugin accepts an unresolved placeholder in a route", PLG_ROUTES, PLUGIN_PKG,
+     "\t\t\tif strings.Contains(f.value, marker) {",
+     "\t\t\tif strings.Contains(f.value, marker) && false {",
+     "^(TestRouteWithAnUnresolvedPlaceholderFailsTheDeploy)$", 1),
+
+    ("routes", "plugin label summary iterated in map order", PLG_ROUTES, PLUGIN_PKG,
+     "\tsort.Strings(labels)\n", "\t_ = sort.Strings\n",
+     "^(TestRoutingEnvJSONIsStableAcrossCalls)$", 1),
+
+    # The boot path. NOTIFIER_ROUTES/NOTIFIER_DEFAULTS are the only way a
+    # declaration reaches the service, and an invalid one must stop the
+    # boot rather than come up with a table the operator did not write.
+    ("routes", "invalid NOTIFIER_ROUTES does not stop the boot", SVC_MAIN, SVC_CMD_PKG,
+     "\t\tif r.Name == \"\" {\n\t\t\treturn nil, fmt.Errorf(\"route #%d has no name\", i)\n\t\t}\n",
+     "\t\t_ = i\n",
+     "^(TestLoadManagedRoutesRejects)$", 1),
+
+    ("routes", "omitted enabled means false", SVC_MAIN, SVC_CMD_PKG,
+     "\t\tenabled := r.Enabled == nil || *r.Enabled\n",
+     "\t\tenabled := r.Enabled != nil && *r.Enabled\n",
+     "^(TestLoadManagedRoutesEnabledDefaultsToTrue)$", 1),
+
+    ("routes", "boot skips route validation", SVC_MAIN, SVC_CMD_PKG,
+     "\tif err := events.ValidateRouteTable(records, table, nil); err != nil {\n\t\treturn nil, err\n\t}\n",
+     "\t_, _ = records, table\n",
+     "^(TestLoadManagedRoutesRejects)$", 1),
+
+    ("routes", "an absent NOTIFIER_DEFAULTS is an empty declaration", SVC_MAIN, SVC_CMD_PKG,
+     "\traw := strings.TrimSpace(os.Getenv(\"NOTIFIER_DEFAULTS\"))\n\tif raw == \"\" {\n\t\treturn nil, nil\n\t}\n",
+     "\traw := strings.TrimSpace(os.Getenv(\"NOTIFIER_DEFAULTS\"))\n\tif raw == \"\" {\n\t\treturn &events.RoutingDefaults{}, nil\n\t}\n",
+     "^(TestLoadRoutingDefaultsAbsentIsNil)$", 1),
+
 ]
 
 TEST_FILE_PREFIXES = (
@@ -1317,6 +1525,11 @@ TEST_FILE_PREFIXES = (
     "project_key_test.go:", "tenant_binding_test.go:", "project_key_wire_test.go:",
     "event_token_project_key_test.go:", "deregister_test.go:", "provision_only_test.go:",
     "reencrypt_test.go:",
+    # P1 routing. routes_test.go is the SERVICE's internal/api suite and
+    # routes_cfg_test.go the plugin's renderer suite — different files,
+    # one letter apart, both needed.
+    "routing_doc_test.go:", "routing_test.go:", "routes_test.go:",
+    "routes_cfg_test.go:", "routes_env_test.go:",
 )
 COMPILE_MARKERS = ("build failed", "undefined:", "declared and not used", "cannot use")
 

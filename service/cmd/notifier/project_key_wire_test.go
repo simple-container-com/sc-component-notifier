@@ -73,7 +73,11 @@ func TestProjectKey_Wire(t *testing.T) {
 	if got := call(base, okTenantKey, ""); !pastAuth(got) {
 		t.Errorf("legacy default: master-signed token got %d, want it past auth", got)
 	}
-	if !strings.Contains(logs.String(), `"tenant":"`+tenant+`"`) {
+	// contains(), not String(): this line is written WHILE the request is
+	// handled, so unlike the boot warning above it is not ordered against
+	// the response the client already has. The boot warnings are safe with
+	// a plain read because okStart's /healthz poll happens after them.
+	if !logs.contains(`"tenant":"` + tenant + `"`) {
 		t.Errorf("legacy acceptance did not log the tenant\nlogs:\n%s", logs.String())
 	}
 

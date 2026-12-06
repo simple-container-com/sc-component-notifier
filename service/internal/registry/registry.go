@@ -96,6 +96,12 @@ type Registry struct {
 	managed map[string]Managed
 	log     Logger
 	now     func() time.Time
+
+	// managedRoutes is a SLICE, not a map: order is precedence, and a
+	// map would silently reorder the operator's routing table on every
+	// boot.
+	managedRoutes   []ManagedRoute
+	managedDefaults *events.RoutingDefaults
 }
 
 // Config wires a Registry.
@@ -111,6 +117,15 @@ type Config struct {
 
 	// Managed is the declarative set, credentials already resolved.
 	Managed []Managed
+
+	// ManagedRoutes is the declarative routing table, IN ORDER.
+	// Optional: with none declared, the per-channel filters are the
+	// whole routing table, exactly as before routes existed.
+	ManagedRoutes []ManagedRoute
+
+	// ManagedDefaults is the declared fallback channel. Nil means no
+	// declaration, which leaves any SPA-set value alone.
+	ManagedDefaults *events.RoutingDefaults
 
 	Log Logger
 	Now func() time.Time
@@ -129,7 +144,31 @@ func New(cfg Config) *Registry {
 	for _, m := range cfg.Managed {
 		managed[m.Name] = m
 	}
-	return &Registry{store: cfg.Store, sealer: cfg.Sealer, managed: managed, log: log, now: now}
+	return &Registry{
+		store:           cfg.Store,
+		sealer:          cfg.Sealer,
+		managed:         managed,
+		log:             log,
+		now:             now,
+		managedRoutes:   cfg.ManagedRoutes,
+		managedDefaults: cfg.ManagedDefaults,
+	}
+}
+
+// tolerateSeedWriteFailure reports whether a failed seeding write is the
+// benign "this replica does not hold the go-embedb write lease" case.
+//
+// Same rationale as the guard in Seed, and the same incident behind it
+// (live-caught 2026-11-24: five crashed boots in one minute). Seeding is
+// idempotent and the lease owner's write replicates, so a non-owner must
+// warn and carry on rather than die.
+func (r *Registry) tolerateSeedWriteFailure(what string, err error) bool {
+	if !mongox.IsNotWritablePrimary(err) {
+		return false
+	}
+	r.log.Warnf("%s not seeded by this replica: it does not hold the "+
+		"go-embedb write lease; the lease owner seeds it and the write replicates", what)
+	return true
 }
 
 // Seed reconciles the store's managed records against the declaration.
