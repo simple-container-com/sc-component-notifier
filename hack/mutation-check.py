@@ -1424,19 +1424,49 @@ MUTATIONS = [
      '^(TestPreDestroy_DeregistersConsumerWithTokenForThatStackOnly)$', 1),
     # ------------------------------------------------------- project key
     ("projectkey", "project key resolved but not used", PLG_PROJKEY, PLUGIN_PKG,
-     "if v, ok := resolve(ctx, ProjectKeyRef(resName, project)); ok {",
-     "if v, ok := resolve(ctx, ProjectKeyRef(resName, project)); ok && false {",
+     "\tif found {\n\t\treturn v, true, nil\n\t}\n",
+     "\tif found && false {\n\t\treturn v, true, nil\n\t}\n",
      "TestTenantSigningKey_UsesProjectKeyWhenCoreHasIt", 1),
 
     ("projectkey", "deregister ignores the project key", PLG_DEREG, PLUGIN_PKG,
-     "\tsigningKey, _ = TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
-     "\t_, _ = TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
+     "\tsigningKey, _, err := TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
+     "\t_, _, err := TenantSigningKey(ctx, resolve, u.GetResourceName(), project, signingKey)\n",
      "TestTenantSigningKey_UsesProjectKeyWhenCoreHasIt", 1),
 
     ("projectkey", "consumer tokens ignore the project key", PLG_COMPUTE, PLUGIN_PKG,
-     "\tsigningKey, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
-     "\t_, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
+     "\tsigningKey, perProject, resolveErr := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
+     "\t_, perProject, resolveErr := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)\n",
      "TestProcess_SignsConsumerTokensWithProjectKey", 1),
+
+    # The retry and its classification, mutated one layer at a time. These
+    # exist because the ABSENCE of the retry was invisible for the life of
+    # the per-project key: no test ever gave the plugin a transient SCCore,
+    # so a core that merely blipped read as a key the operator never sealed
+    # — and the deploy then told them to declare a provision-only setting.
+    ("projectkey", "a failed read falls back to signingKey", PLG_PROJKEY, PLUGIN_PKG,
+     "\tif err != nil {\n\t\treturn \"\", false, errors.Wrapf(err, \"could not read the project key %q from SC core\", ref)\n\t}\n",
+     "\tif err != nil {\n\t\treturn signingKey, false, nil\n\t}\n",
+     "^(TestResolveSecret_ExhaustedRetriesAreAnError|TestResolveSecret_UndialableCoreIsAnError)$", 1),
+
+    ("projectkey", "the resolve is not retried at all", PLG_PROJKEY, PLUGIN_PKG,
+     "\tfor attempt := 1; attempt <= maxResolveAttempts; attempt++ {\n",
+     "\tfor attempt := 1; attempt <= 1; attempt++ {\n",
+     "^(TestResolveSecret_RetriesTransientThenSucceeds)$", 1),
+
+    ("projectkey", "every gRPC code is retryable", PLG_PROJKEY, PLUGIN_PKG,
+     "\t\tcase !retryableResolveCode(status.Code(err)):\n",
+     "\t\tcase false:\n",
+     "^(TestResolveSecret_PermissionDeniedIsNotRetried)$", 1),
+
+    ("projectkey", "an unreadable key does not fail ComputeProcess", PLG_COMPUTE, PLUGIN_PKG,
+     "\t\treturn nil, errors.Wrapf(resolveErr, \"component %q could not read its project key\", resName)\n",
+     "\t\tresolveErr = nil\n",
+     "^(TestProcess_UnreadableProjectKeyHardFails)$", 1),
+
+    ("projectkey", "deregister discards the read error", PLG_DEREG, PLUGIN_PKG,
+     "\t\treturn 0, err\n\t}\n\tif signingKey == \"\" {\n",
+     "\t\terr = nil\n\t}\n\tif signingKey == \"\" {\n",
+     "^(TestResolveSecret_DeregisterSurfacesAnUnreadableKey)$", 1),
 
     # ---------------------------------------------------------------- routes
     # P1's guards. The group's centre of gravity is the DoD: with no

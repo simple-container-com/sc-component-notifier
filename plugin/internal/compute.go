@@ -136,7 +136,21 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 		serviceURL = parentURL
 	}
 	signingKey, keyErr := p.readSigningKey(input)
-	signingKey, perProject := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)
+	signingKey, perProject, resolveErr := TenantSigningKey(ctx.Context(), p.cfg.ResolveSecret, resName, p.cfg.Project, signingKey)
+	if resolveErr != nil {
+		// The project key could not be READ — which is not the same thing as
+		// the operator never sealing it. Say so in our own words: wrapping
+		// readSigningKey's text here would tell them to declare
+		// `config.signingKey`, which is both wrong (signingKey is
+		// provision-only now) and a dead end.
+		if p.cfg.Progress != nil {
+			// Progress, not just stderr: the host forwards a plugin's stderr
+			// at its own hclog level, which can be Error/Warn, while Progress
+			// lines always reach the deploy log.
+			p.cfg.Progress.Warn("compute-process", fmt.Sprintf("could not read the project key %q from SC core: %v", ProjectKeyRef(resName, p.cfg.Project), resolveErr))
+		}
+		return nil, errors.Wrapf(resolveErr, "component %q could not read its project key", resName)
+	}
 	if keyErr != nil && !perProject {
 		return nil, errors.Wrapf(keyErr, "component %q has neither its project key %q nor signingKey", resName, ProjectKeyRef(resName, p.cfg.Project))
 	}
