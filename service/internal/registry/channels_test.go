@@ -89,6 +89,31 @@ func TestSealCredentialOfNothingIsNothing(t *testing.T) {
 	}
 }
 
+// TestSealCredentialWithoutAKeyStillAcceptsNoCredential pins the ORDER
+// of the two checks in SealCredential: the empty-plaintext
+// short-circuit comes BEFORE the missing-sealer refusal.
+//
+// Written as its own test because the empty check is layered — crypto's
+// Sealer.Seal short-circuits "" too, so a mutation removing the
+// registry's copy proves nothing on its own (see the harness docstring
+// on layered guards). The ORDER is the part only this test can see, and
+// it is load-bearing: a build with no encryption key must still be able
+// to create a webhook channel that has no HMAC secret, which is a
+// legitimate configuration for an unauthenticated receiver. With the
+// checks the other way round, that create fails with "this process has
+// no encryption key" — an error naming a setting the operator does not
+// need, for a credential they never supplied.
+func TestSealCredentialWithoutAKeyStillAcceptsNoCredential(t *testing.T) {
+	f := newFixture(t, nil)
+	sealed, err := f.reg.SealCredential("")
+	if err != nil {
+		t.Fatalf("SealCredential(\"\") on a keyless build: %v — a webhook with no HMAC secret is a legitimate channel, and this refuses to create one", err)
+	}
+	if sealed != nil {
+		t.Errorf("SealCredential(\"\") returned %d bytes, want nil", len(sealed))
+	}
+}
+
 // TestSealCredentialWithoutAKeyExplainsItself: a process booted with no
 // encryption key cannot seal, and the refusal has to say what to fix.
 // Silently storing the plaintext would be the worse failure.

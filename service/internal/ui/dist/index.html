@@ -2,13 +2,18 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <title>sc-component-dummy</title>
+    <title>sc-component-notifier</title>
   </head>
   <body>
-    <h1>sc-component-dummy</h1>
-    <p>Placeholder — the real SPA is built by <code>npm run build:prod</code>
-    in <code>service/internal/ui/</code> and replaces this file. The file must
-    exist for <code>//go:embed all:dist</code> to compile; any content works
-    until the first build.</p>
+    <h1>sc-component-notifier</h1>
+    <p>Placeholder. The real SPA is built by <code>npm run build:prod</code> in
+    <code>service/internal/ui/</code>, which overwrites this file and writes
+    <code>dist/assets/</code> alongside it; in a deployed image that build runs
+    in the Dockerfile's Node stage. This file exists only so
+    <code>//go:embed all:dist</code> compiles outside Docker — an embed of a
+    missing directory is a compile error, not a warning.</p>
+    <p>If you are reading this in a browser against a running notifier, the
+    binary serving you was built without that Node stage, so it has no SPA.
+    The API is unaffected and still at <code>/api/v1/…</code>.</p>
   </body>
 </html>

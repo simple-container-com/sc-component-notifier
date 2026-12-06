@@ -68,8 +68,9 @@ into both the derived key and the GCM additional data, and a mutation
 removing either alone still fails the round trip. The fix is a test per
 layer (TestDEKDependsOnTheScope, TestOpenPassesTheScopeAsAdditionalData),
 not one mutation that breaks both. Where breaking both really is the only
-observable fault, say so and set the occurrence count to 2 — see
-"delivered rows stay due (both Done() guards)".
+observable fault, mutate the shared DEFINITION rather than the call sites
+— see "delivered rows stay due (both Done() guards)", whose occurrence
+count went stale as soon as a third caller of Done() was added.
 
 The working tree is restored after every mutation, including on failure
 and on Ctrl-C. Run it on a clean tree anyway: a crash mid-write would
@@ -102,6 +103,7 @@ TENANT_PKG = "./internal/tenant/"
 ADMIN_PKG = "./internal/goembedbadmin/"
 MONGOX_PKG = "./internal/mongox/"
 PLUGIN_PKG = "./internal/"
+UI_PKG = "./internal/ui/"
 PLG_CMD_PKG = "./cmd/sc-component-notifier/"
 # The SERVICE module's cmd package. Easy to confuse with PLG_CMD_PKG
 # above — both are "the cmd package", and reaching for the wrong one
@@ -156,6 +158,16 @@ ROUTING_DOC = "service/internal/events/routing_doc.go"
 REG_ROUTING = "service/internal/registry/routing.go"
 API_ROUTES = "service/internal/api/routes.go"
 PLG_ROUTES = "plugin/internal/routes_cfg.go"
+
+# P2. The SPA surface: the channel and delivery handlers the dashboard
+# drives, the registry helpers they must go through, and the static
+# handler that makes a client-side route survive a reload.
+API_CHANNELS = "service/internal/api/channels.go"
+API_DELIVERIES = "service/internal/api/deliveries.go"
+REG_CHANNELS = "service/internal/registry/channels.go"
+CHANNEL_DOC = "service/internal/events/channel_doc.go"
+MODEL = "service/internal/events/model.go"
+SPA = "service/internal/ui/spa.go"
 
 # (group, name, file, test-package, find, replace, test-regex, occurrences)
 MUTATIONS = [
@@ -226,9 +238,18 @@ MUTATIONS = [
     # and ListDue's own filter are belt-and-braces: breaking either alone
     # is still covered by the other, which is the point of having both.
     # Only breaking BOTH makes a delivered row due again.
-    ("events", "delivered rows stay due (both Done() guards)", BLOB, EVENTS,
-     "if d.Done() {", "if false {",
-     "TestRetrySucceedsAndStopsBeingDue", 2),
+    #
+    # Mutated at the DEFINITION rather than by replacing `if d.Done() {`
+    # with an occurrence count of 2. That count went stale the moment P2
+    # added a third call site (RequeueDelivery's terminal-row guard), and
+    # the harness reported STALE on an entry that was still perfectly
+    # valid — the count was never the thing being asserted. Mutating
+    # Done() breaks every guard built on it in one place and cannot be
+    # invalidated by a new caller.
+    ("events", "delivered rows stay due (both Done() guards)", MODEL, EVENTS,
+     "func (d *Delivery) Done() bool { return d.DeliveredAt != nil || d.GiveUpAt != nil }",
+     "func (d *Delivery) Done() bool { return false }",
+     "TestRetrySucceedsAndStopsBeingDue", 1),
 
     # -------------------------------------------------------------- telegram
     ("telegram", "'<' left unescaped", TG, TG_PKG,
@@ -1022,6 +1043,25 @@ MUTATIONS = [
      "\t\tVersion: version,\n", "",
      "TestBinaryReportsItsBuildOnHealthzAndSession", 1),
 
+    # The negative control inside that binary test, which exists so the
+    # two assertions above cannot pass by every path answering the same
+    # body. It needs an entry of its own because P2 had to REWRITE it:
+    # it used to assert "an unknown path does not return 200", and the
+    # SPA fallback made that false on purpose (an extension-less path
+    # outside /api/ is now answered with the shell and a 200, which is
+    # what makes a deep link survive a reload). The control now asserts
+    # on the BODY instead, and this mutation is what proves the new form
+    # still bites: wire the version document onto the catch-all and the
+    # control must go red.
+    #
+    # ui.Handler(spaFS) is kept as a discarded call rather than deleted,
+    # because dropping it leaves spaFS unused and the harness reports
+    # INVALID instead of telling us anything.
+    ("session", "the build stamp served on every path", SVC_MAIN, SVC_CMD_PKG,
+     "mux.Handle(\"/*\", ui.Handler(spaFS))",
+     "mux.Handle(\"/*\", api.Healthz(version))\n\t\t_ = ui.Handler(spaFS)",
+     "TestBinaryReportsItsBuildOnHealthzAndSession", 1),
+
     # ------------------------------------------------------------- mongox
     # go-embedb grants ONE write lease per tenant and classifies every
     # DDL op — createIndexes included — as RMW, so a non-owner replica
@@ -1512,6 +1552,294 @@ MUTATIONS = [
      "\traw := strings.TrimSpace(os.Getenv(\"NOTIFIER_DEFAULTS\"))\n\tif raw == \"\" {\n\t\treturn &events.RoutingDefaults{}, nil\n\t}\n",
      "^(TestLoadRoutingDefaultsAbsentIsNil)$", 1),
 
+    # ------------------------------------------------------------- channels
+    # P2's channel surface. Everything here is reachable from the SPA with
+    # an operator cookie, which is also what makes it reachable with a
+    # PUBLISHER's token if a gate goes missing — see Trap 19 in the routes
+    # group above. The credential entries are the other half: a channel
+    # that saves cleanly and never delivers, or one whose bot token sits
+    # unsealed in object storage, both list as perfectly healthy.
+
+    # All SIX handlers in one entry, same reasoning as the routing matrix:
+    # the test asserts 401-unauthenticated / 403-publisher / 2xx-operator on
+    # every channel endpoint, so one entry over the whole surface is a
+    # stronger claim than six each proving one line.
+    ("channels", "channel endpoints readable by any valid token", API_CHANNELS, API_PKG,
+     "\t\tif !requireOperator(w, r) {\n\t\t\treturn\n\t\t}\n",
+     "\t\tif false {\n\t\t\treturn\n\t\t}\n",
+     "^(TestChannelEndpointsRequireAnOperatorToken)$", 6),
+
+    # The status code and the write are separate failures. requireOperator
+    # returns a bool, so a handler that rendered the 403 and carried on
+    # would satisfy the matrix above while storing the channel, sealing the
+    # submitted token and sending the test message.
+    ("channels", "a refused channel write reaches the store anyway", API_CHANNELS, API_PKG,
+     "\t\tif !requireOperator(w, r) {\n\t\t\treturn\n\t\t}\n",
+     "\t\tif !requireOperator(w, r) {\n\t\t\t_ = r\n\t\t}\n",
+     "^(TestChannelWritesRefusedBeforeTheStore)$", 6),
+
+    # Read from the DECLARATION, not the stored Managed flag: a replica
+    # that never got the go-embedb write lease has the declared name
+    # stored WITHOUT the flag, so the stored-record check alone lets the
+    # SPA overwrite a server.yaml channel there. Create is a separate
+    # entry from update/delete because it keys on the BODY name while the
+    # other two key on the path.
+    ("channels", "managed channel editable from the SPA (update, delete)", API_CHANNELS, API_PKG,
+     "\t\tif _, managed := reg.ManagedNames()[name]; managed {",
+     "\t\tif _, managed := reg.ManagedNames()[name]; managed && false {",
+     "^(TestChannelWritesRefuseAManagedName)$", 2),
+
+    ("channels", "managed channel re-creatable from the SPA", API_CHANNELS, API_PKG,
+     "\t\tif _, managed := reg.ManagedNames()[req.Name]; managed {",
+     "\t\tif _, managed := reg.ManagedNames()[req.Name]; managed && false {",
+     "^(TestChannelWritesRefuseAManagedName)$", 1),
+
+    # The registry half of the same guard. Mutated to iterate the STORED
+    # records instead of the declaration, which is the shape the bug
+    # actually takes — an un-seeded declared channel then reads as
+    # SPA-owned and the handler gates above have nothing to refuse.
+    ("channels", "ManagedNames reads the stored flag, not the declaration", REG_CHANNELS, REG_PKG,
+     "\tfor name := range r.managed {", "\tfor name := range map[string]struct{}{} {",
+     "^(TestManagedNamesReadsTheDeclarationNotTheStoredFlag)$", 1),
+
+    # An empty plaintext seals to nil, so HasCredential() stays truthful.
+    # The mutation is the ORDER, not the check: crypto's Sealer.Seal
+    # short-circuits "" as well, so deleting the registry's copy proves
+    # nothing (the layered-guard case in the docstring above) — but
+    # moving it BELOW the missing-sealer refusal does. A keyless build
+    # then cannot create a webhook with no HMAC secret, failing it with
+    # an error naming a setting the operator does not need for a
+    # credential they never supplied.
+    ("channels", "the empty-credential check sits below the keyless refusal", REG_CHANNELS, REG_PKG,
+     "\tif plaintext == \"\" {\n\t\treturn nil, nil\n\t}\n\tif r.sealer == nil {",
+     "\tif r.sealer == nil {",
+     "^(TestSealCredentialWithoutAKeyStillAcceptsNoCredential)$", 1),
+
+    # The three-state credential pointer. The nil arm is the whole reason
+    # the field is a pointer, and breaking it is the "every save wipes the
+    # token" bug: an operator edits a severity floor and delivery stops.
+    ("channels", "an omitted credential wipes the stored one", API_CHANNELS, API_PKG,
+     "\t\tcase req.Credential == nil:\n\t\t\trec.Credential = existing.Credential\n",
+     "\t\tcase req.Credential == nil:\n",
+     "^(TestChannelUpdateCredentialThreeStates)$", 1),
+
+    # The empty-string arm is how a token is REVOKED without deleting the
+    # channel and the routes that name it. Mutated to the nil arm's
+    # behaviour, which is the bug's real shape: the operator clears the
+    # field, the save succeeds, the page shows no credential held because
+    # the response is re-rendered from a record that still has one — and
+    # the revoked token keeps delivering.
+    #
+    # NOT mutated to "fall through to the default arm and seal \"\"":
+    # SealCredential("") answers nil, so that mutation stores nil too and
+    # the test passes. It would report a good guard as decorative.
+    ("channels", "an explicit empty credential does not revoke", API_CHANNELS, API_PKG,
+     "\t\tcase *req.Credential == \"\":\n\t\t\trec.Credential = nil\n",
+     "\t\tcase *req.Credential == \"\":\n\t\t\trec.Credential = existing.Credential\n",
+     "^(TestChannelUpdateCredentialThreeStates)$", 1),
+
+    # Sealing belongs to the registry, under registry.CredentialScope.
+    # Storing the plaintext is the loud failure; sealing under the
+    # handler's own scope is the quiet one — ciphertext the registry's
+    # credential() cannot open, so the channel saves, lists as having a
+    # credential, and never delivers. Two entries because create and
+    # update seal in separate switch statements and a refactor fixes one.
+    ("channels", "create stores the credential unsealed", API_CHANNELS, API_PKG,
+     "\t\t\trec.Credential = sealed\n\t\t}\n\n\t\tif err := store.PutChannel(r.Context(), rec); err != nil {\n\t\t\tslog.Error(\"channel create failed\"",
+     "\t\t\trec.Credential = []byte(*req.Credential)\n\t\t\t_ = sealed\n\t\t}\n\n\t\tif err := store.PutChannel(r.Context(), rec); err != nil {\n\t\t\tslog.Error(\"channel create failed\"",
+     "^(TestChannelWriteRendersThroughStatus1)$", 1),
+
+    ("channels", "update stores the credential unsealed", API_CHANNELS, API_PKG,
+     "\t\t\trec.Credential = sealed\n\t\t}\n\n\t\tif err := store.PutChannel(r.Context(), rec); err != nil {\n\t\t\tslog.Error(\"channel update failed\"",
+     "\t\t\trec.Credential = []byte(*req.Credential)\n\t\t\t_ = sealed\n\t\t}\n\n\t\tif err := store.PutChannel(r.Context(), rec); err != nil {\n\t\t\tslog.Error(\"channel update failed\"",
+     "^(TestChannelUpdateCredentialThreeStates)$", 1),
+
+    # A sealing failure means the build has no encryption key. Storing the
+    # record anyway produces a channel that lists fine and delivers
+    # nothing — and the 500 would have told the operator the write failed.
+    ("channels", "a sealing failure stores the channel anyway", API_CHANNELS, API_PKG,
+     "\t\t\t\twriteErr(w, http.StatusInternalServerError, err.Error())\n\t\t\t\treturn\n\t\t\t}\n\t\t\trec.Credential = sealed\n",
+     "\t\t\t\twriteErr(w, http.StatusInternalServerError, err.Error())\n\t\t\t}\n\t\t\trec.Credential = sealed\n",
+     "^(TestChannelWriteSealingFailureIsActionable)$", 2),
+
+    # Every write response is rendered through Status1 — the same
+    # projection the list uses — and NOT from the record the handler just
+    # built. "Just return what we stored" is the natural refactor and it
+    # is the leak: ChannelRecord.Credential carries a `json:"credential"`
+    # tag (it has to, it is what gets persisted), so the sealed token
+    # lands in the create/update response body. Two entries, because the
+    # two handlers render separately.
+    ("channels", "the create response renders the stored record", API_CHANNELS, API_PKG,
+     "\t\twriteChannelStatus(w, r.Context(), reg, rec.Name, http.StatusCreated)",
+     "\t\twriteJSON(w, http.StatusCreated, rec)",
+     "^(TestChannelResponsesNeverEchoACredential)$", 1),
+
+    ("channels", "the update response renders the stored record", API_CHANNELS, API_PKG,
+     "\t\twriteChannelStatus(w, r.Context(), reg, rec.Name, http.StatusOK)",
+     "\t\twriteJSON(w, http.StatusOK, rec)",
+     "^(TestChannelResponsesNeverEchoACredential)$", 1),
+
+    # Deleting a channel a route still names leaves a dangling reference,
+    # which ValidateRouteTable refuses on the routing side — so the SPA's
+    # routing page could not be saved at all until the operator worked out
+    # which rule was broken. Managed routes count: those cannot be edited
+    # from the SPA, so that state is unrecoverable without a redeploy.
+    ("channels", "a referenced channel is deletable", API_CHANNELS, API_PKG,
+     "\t\t} else if len(blockers) > 0 {", "\t\t} else if len(blockers) > 0 && false {",
+     "^(TestChannelDeleteRefusedWhileReferenced)$", 1),
+
+    # The SSRF gate on a SPA-submitted webhook URL. Link-local carries the
+    # cloud metadata endpoint, so a notifier that can be pointed at it is
+    # a credential-exfiltration primitive with an operator cookie as the
+    # only cost. Private is the deliberate trade-off documented in
+    # refuseInternalIP: expressible in server.yaml, refused over HTTP.
+    ("channels", "the metadata endpoint is a valid webhook target", CHANNEL_DOC, EVENTS,
+     "\tcase ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():",
+     "\tcase false:",
+     "^(TestValidateWebhookURLRefusesInternalTargets)$", 1),
+
+    ("channels", "an in-VPC address is accepted over HTTP", CHANNEL_DOC, EVENTS,
+     "\tcase ip.IsPrivate():", "\tcase false:",
+     "^(TestValidateWebhookURLRefusesInternalTargets)$", 1),
+
+    # ----------------------------------------------------------- deliveries
+    # The delivery log and its retry button. The whole group is shaped by
+    # one rule: a duplicate alert is worse than a late one, so the status,
+    # the retryable verdict and the re-queue predicate all live on the
+    # SERVER and the SPA renders what it is told.
+
+    ("deliveries", "delivery log readable by any valid token", API_DELIVERIES, API_PKG,
+     "\t\tif !requireOperator(w, r) {\n\t\t\treturn\n\t\t}\n",
+     "\t\tif false {\n\t\t\treturn\n\t\t}\n",
+     "^(TestDeliveryEndpointsRequireAnOperatorToken)$", 2),
+
+    # Retryable is the server's verdict on the button, and only a given-up
+    # row has one. Offering it on a pending row invites an operator to
+    # reset the counter of a delivery mid-chain, which is how one
+    # notification becomes an unbounded number of them.
+    ("deliveries", "every row is retryable", API_DELIVERIES, API_PKG,
+     "\tcase d.DeliveredAt != nil:\n\t\tv.Status = DeliveryStatusDelivered\n",
+     "\tcase d.DeliveredAt != nil:\n\t\tv.Status = DeliveryStatusDelivered\n\t\tv.Retryable = true\n",
+     "^(TestDeliveriesListComputesStatusAndRetryable)$", 1),
+
+    # Filters BEFORE the limit. A truncating read makes "show me the
+    # given-up rows" mean "the given-up rows among the most recent 100",
+    # which on a healthy notifier is none of them — the page would say
+    # nothing failed while rows sat failed in the store.
+    ("deliveries", "the store truncates before the filters run", API_DELIVERIES, API_PKG,
+     "\t\trows, err := store.ListDeliveries(r.Context(), 0)",
+     "\t\trows, err := store.ListDeliveries(r.Context(), limit)",
+     "^(TestDeliveriesListFiltersBeforeTheLimit)$", 1),
+
+    # An unknown `status` is REFUSED, not ignored. A typo'd filter that
+    # silently matched everything reads as "nothing was given up".
+    ("deliveries", "an unknown status filter matches everything", API_DELIVERIES, API_PKG,
+     "\t\tcase \"\", DeliveryStatusDelivered, DeliveryStatusGaveUp, DeliveryStatusPending:\n\t\tdefault:",
+     "\t\tcase \"\", DeliveryStatusDelivered, DeliveryStatusGaveUp, DeliveryStatusPending:\n\t\tcase \"never\":",
+     "^(TestDeliveriesListRejectsAnUnknownStatus)$", 1),
+
+    # The effective limit is ECHOED, so a SPA that asked for 10000 can
+    # tell it was capped rather than concluding there are only
+    # MaxDeliveryLimit rows in history — the difference between "the log
+    # is short" and "the log is truncated". Mutated to cap the ROWS but
+    # echo the request, which is the shape that reads as correct.
+    ("deliveries", "the echoed limit is what the client asked for", API_DELIVERIES, API_PKG,
+     "\t\tif limit > MaxDeliveryLimit {\n\t\t\tlimit = MaxDeliveryLimit\n\t\t}\n",
+     "",
+     "^(TestDeliveriesListLimit)$", 1),
+
+    # Requeue is the predicate, in the model, called by the handler: a
+    # second implementation of "may this be retried" in the HTTP layer is
+    # how the two disagree. The attempt reset is what makes the button do
+    # anything — a row at the cap gets no further attempt.
+    ("deliveries", "a re-queued row keeps its attempt count", MODEL, EVENTS,
+     "\td.Attempts = 0\n", "",
+     "^(TestRequeueResetsTheAttemptCounter|TestDeliveryRetryRequeuesAGivenUpRow)$", 1),
+
+    # Re-queueing a row that is still pending resets the counter of a
+    # delivery mid-chain: the 2026-09-19 incident's exact shape, re-entered
+    # through the UI.
+    ("deliveries", "a pending row can be re-queued", MODEL, EVENTS,
+     "\tif !d.Done() {\n\t\treturn fmt.Errorf(\"delivery %s is still pending",
+     "\tif false {\n\t\treturn fmt.Errorf(\"delivery %s is still pending",
+     "^(TestRequeueRefusesAPendingRow)$", 1),
+
+    # "Retry" on a delivered row means "send this message again", and a
+    # second copy of an alert that already arrived is the failure mode the
+    # whole package is shaped around. Refused separately from the pending
+    # case so the message can say which.
+    ("deliveries", "a delivered row can be re-sent", MODEL, EVENTS,
+     "\tif d.DeliveredAt != nil {\n\t\t// Delivered rows are refused separately",
+     "\tif false {\n\t\t// Delivered rows are refused separately",
+     "^(TestRequeueRefusesADeliveredRow)$", 1),
+
+    # RequeuedAt answers "did somebody already press retry", which is the
+    # first question asked when an alert arrives twice. Nothing else
+    # distinguishes a re-queued row from one never tried.
+    ("deliveries", "a re-queued row is indistinguishable from an untried one", MODEL, EVENTS,
+     "\td.RequeuedAt = &now\n", "\t_ = now\n",
+     "^(TestRequeueResetsTheAttemptCounter)$", 1),
+
+    # The store's own guard, behind the model's. Writing a Done() row into
+    # pending/ produces a row the drain skips forever while the SPA shows
+    # it as queued — a retry that reports success and never sends.
+    ("deliveries", "a terminal row is storable as pending", BLOB, EVENTS,
+     "\tif d.Done() {\n\t\t// The caller must reset the terminal fields",
+     "\tif false {\n\t\t// The caller must reset the terminal fields",
+     "^(TestRequeueDeliveryRefusesATerminalRow)$", 1),
+
+    # A crash between the two writes of a requeue leaves the row listed in
+    # BOTH prefixes, and the de-dup has to pick the pending copy — picking
+    # the terminal one shows the operator a row they just re-queued as
+    # still given up, and the button does nothing a second time.
+    ("deliveries", "a crashed requeue de-dupes to the terminal copy", BLOB, EVENTS,
+     "\tif (a.RequeuedAt != nil) != (b.RequeuedAt != nil) {\n\t\treturn a.RequeuedAt != nil\n\t}\n", "",
+     "^(TestListDeliveriesDedupesACrashedTransition)$", 1),
+
+    # ------------------------------------------------------------------ spa
+    # The static handler behind the client-side router. Every entry here
+    # is a bug that only shows up on the SECOND visit — a reload, a
+    # bookmark, a link pasted into an incident channel — which is exactly
+    # when an operator is under pressure.
+
+    ("spa", "no fallback at all (a bare file server)", SPA, UI_PKG,
+     "\t\tif !spaFallbackApplies(r, dist) {", "\t\tif true {",
+     "^(TestSPADeepLinksServeTheShell)$", 1),
+
+    # Rewriting to /index.html rather than / looks equivalent and is not:
+    # http.FileServer canonicalises an explicit index.html away with a 301
+    # to "./", the browser follows it, and the reload of /channels lands
+    # on / with the path gone from the address bar. The deep link appears
+    # to work and silently drops the operator on the first page.
+    ("spa", "fallback rewrites to /index.html and the 301 loses the path", SPA, UI_PKG,
+     "\t\tr2.URL.Path = \"/\"", "\t\tr2.URL.Path = \"/index.html\"",
+     "^(TestSPADeepLinksServeTheShell)$", 1),
+
+    # A missing asset must stay a 404. Answering a .js request with
+    # index.html makes the browser parse HTML as JavaScript and report
+    # "Unexpected token '<'", which sends whoever reads it looking for a
+    # syntax error in the bundle instead of a missing file.
+    ("spa", "a missing asset is answered with the shell", SPA, UI_PKG,
+     "\tif path.Ext(p) != \"\" {\n\t\treturn false\n\t}\n", "",
+     "^(TestSPAMissingAssetStaysA404)$", 1),
+
+    ("spa", "api paths are swallowed by the shell", SPA, UI_PKG,
+     "\tif strings.HasPrefix(p, \"/api/\") || p == \"/api\" {\n\t\treturn false\n\t}\n", "",
+     "^(TestSPADoesNotSwallowAPIPaths)$", 1),
+
+    ("spa", "a POST to an unknown path gets a 200 and a document", SPA, UI_PKG,
+     "\tif r.Method != http.MethodGet && r.Method != http.MethodHead {\n\t\treturn false\n\t}\n", "",
+     "^(TestSPAFallbackIsGETAndHEADOnly)$", 1),
+
+    # The existence check is the one that needed a fixture change to prove
+    # anything: with every file in testDist() carrying an extension, the
+    # extension check above already answered for all of them and this
+    # mutation survived. _headers (a real, extension-less file) is in the
+    # fixture for exactly this reason — see TestSPARealFileWithoutAnExtension.
+    ("spa", "a real extension-less file is shadowed by the shell", SPA, UI_PKG,
+     "\tif _, err := fs.Stat(dist, name); err == nil {\n\t\treturn false\n\t}\n", "",
+     "^(TestSPARealFileWithoutAnExtension)$", 1),
+
 ]
 
 TEST_FILE_PREFIXES = (
@@ -1530,6 +1858,11 @@ TEST_FILE_PREFIXES = (
     # one letter apart, both needed.
     "routing_doc_test.go:", "routing_test.go:", "routes_test.go:",
     "routes_cfg_test.go:", "routes_env_test.go:",
+    # P2 SPA surface. channel_doc_test.go holds both the SSRF gate and the
+    # Requeue predicate; spa_test.go is the only test file in internal/ui
+    # and the only one that does NOT read the committed dist/.
+    "channels_test.go:", "deliveries_test.go:", "channel_doc_test.go:",
+    "spa_test.go:",
 )
 COMPILE_MARKERS = ("build failed", "undefined:", "declared and not used", "cannot use")
 

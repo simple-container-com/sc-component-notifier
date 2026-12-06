@@ -519,7 +519,14 @@ func main() {
 	if err != nil {
 		slog.Warn("SPA dist not embedded (build not run?) — serving fallback", "err", err)
 	} else {
-		mux.Handle("/*", http.FileServer(http.FS(spaFS)))
+		// ui.Handler, not a bare http.FileServer: the SPA has a client
+		// side router now, so /channels and /deliveries are real URLs
+		// that do not exist in dist/. A file server 404s them, which
+		// means a page that works when clicked and breaks on reload —
+		// or on a link pasted into an incident channel. The fallback is
+		// narrow (GET/HEAD, no /api, extension-less paths only); see
+		// internal/ui/spa.go for why each exclusion is there.
+		mux.Handle("/*", ui.Handler(spaFS))
 	}
 
 	// Bridge through go-aws-lambda-sdk, the fleet pattern, rather than
