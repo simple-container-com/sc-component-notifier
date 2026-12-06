@@ -18,13 +18,13 @@ and two of them are already stale (noted below, with the evidence).
 | P0 — make the pipe real | **code done, live E2E owed** | see below |
 | P1 — routing table & defaults | **shipped and deployed** | `6a251ad`, PR #32 |
 | P2 — SPA: channels, routes, defaults, test-send | **shipped and deployed** | `c41f0c1`, PR #33 |
-| P3 — email channel via SES | **not started, unblocked** | `ChannelTypeEmail` declared and refused, `api/notifier.go:347` |
+| P3 — email channel via SES | **dropped** — see below | — |
 | P4 — observatory alerting engine | not started, wants P0's E2E first | — |
-| P5 — Kubernetes + hardening | not started; the SSRF half is partly done | `events.ValidateWebhookURL` |
+| P5 — Kubernetes + hardening | not started; **webhook SSRF is now closed** | `channel.RefuseInternalIP` |
 
 Design dependency order is P0 → P1 → (P2, P3 in parallel) → P4 → P5. P1
-and P2 are done, so **P3 is available now** and P4 wants P0's live
-verification first.
+and P2 are done, P3 is dropped, so **P4 is the next feature slice** and
+it wants P0's live verification first.
 
 ### The pin, and why it was the first thing to fix
 
@@ -65,6 +65,25 @@ Two mechanics that make a bump cheap but also make it easy to get wrong:
   failed, and both read as normal releases on the Releases page.
   `curl -s https://hub.docker.com/v2/repositories/simplecontainer/sc-component-notifier/tags`
   is the check.
+
+### P3 (email via SES) is dropped — operator decision, 2026-12-06
+
+Telegram covers the need today, and **SES is not the long-term
+preference**, so building an SES channel now would be writing a delivery
+path we expect to replace. The design doc still describes P3; treat this
+file as the authority on whether it is being built.
+
+What this costs, written down rather than discovered later:
+
+- `ChannelTypeEmail = "email"` stays declared (`api/notifier.go:235`)
+  and actively refused (`:347`). That is the honest state — a declared
+  type that errors beats a type that accepts config and never delivers.
+- Email-shaped requirements the design put under P3 are **not** lost,
+  they are unowned: recipient routing (open question 1 below), and
+  `Health()` surfacing an unverified identity. Whatever replaces SES
+  inherits both, and the `channel.Channel` seam is what makes that a new
+  subpackage rather than a new branch in the send path.
+- Nothing else was blocked on P3, so there is no knock-on.
 
 ## 1. P0's live E2E — the only thing standing between us and a validated pipe
 
@@ -108,50 +127,72 @@ Script the E2E under `hack/` rather than doing it by hand. The project's
 history is that deploy and wiring defects only ever appear live, so this
 is a procedure we will run again.
 
-## 2. P3 — email via SES
+## 2. Webhook SSRF — pulled out of P5 and SHIPPED
 
-The only slice that is unblocked **in this repo** right now, and the one
-to pick up if P0's E2E is waiting on an operator.
+Done, 2026-12-06, in the same session that dropped P3. Recorded here
+because the design doc still schedules it under P5, and because the
+*shape* of the fix is the reusable part.
 
-`ChannelTypeEmail = "email"` is already declared (`api/notifier.go:235`)
-and actively refused (`:347`, *"which is not implemented yet — use %s or
-%s"*). `service/internal/channel/` has `telegram/` and `webhook/` and no
-third. The work:
+It was the one item in P5 that was a live exposure rather than a feature
+gap, and it was in *this* repo — so with P3 dropped and P0 waiting on an
+operator, it was the slice that could be finished without a gate.
 
-- `channel/email` on SES v2 `SendEmail`, behind the existing
-  `channel.Channel` seam — no new abstraction.
-- **`Health()` calls `GetAccount` + `GetIdentityVerificationAttributes`.**
-  This is the part not to skip. A send-only channel with no health probe
-  is how you find out about an outage from the person who didn't get
-  paged; an unverified identity has to show **red in the SPA**, not lose
-  mail quietly. P2 already renders a per-channel health column, so there
-  is somewhere for the answer to go.
-- Size caps; subject `[SEV] title`.
-- Remove the refusal, **keep** `from`/`to` validation.
-- `ses:SendEmail` requested through **template vocabulary**. CLAUDE.md
-  invariant: no code in the plugin writes IAM directly.
-- `email` must be added to `ComponentAllowedOverrides` if any new config
-  key comes with it. (`routes`/`defaults` are already there as of P1 —
-  another spot where the design doc's §13 verified-state note has been
-  overtaken.)
+**The hole.** P2 shipped `events.ValidateWebhookURL`, which refuses at
+write time a non-`https` scheme and a literal loopback / link-local /
+unspecified / private destination. That left DNS rebinding: a HOSTNAME
+resolving to a blocked address passes the write-time check, because at
+write time there is nothing to inspect but a name. Point it at a name you
+control, answer public while the operator saves the channel, answer
+`169.254.169.254` when the notifier sends.
 
-**Operator prerequisite:** a verified SES identity, and out of the SES
-sandbox if volume matters. Worth asking for before writing the code, not
-after.
+**The fix, and why it is at the dialler.** `net.Dialer.Control` runs
+after name resolution and before the connection is established, on the
+address the kernel is about to connect to. The obvious alternative —
+resolve the host in `Send` and compare — is a race: a second lookup can
+return a different answer than the one the transport then uses, so you
+would be checking a different connection than the one you make. Control
+has no such window.
 
-**Deferrable, with the limitation written down:** SNS bounce/complaint
-suppression. Acceptable to skip while recipients are a small fixed
-internal list — not acceptable to skip silently.
+Three things worth knowing before touching it:
 
-**DoD:** a critical event reaches a real inbox; an unverified identity
-shows red in the SPA rather than failing silent.
+- **One predicate, two layers.** `channel.RefuseInternalIP` is called by
+  both `ValidateWebhookURL` (write time, for the operator-facing error)
+  and the dialler (send time, for the address actually dialled). It lives
+  in `channel` rather than `events` because of the import direction:
+  `events` imports `channel`, never the reverse, so a predicate there
+  could not be reached from the send path without a cycle. Two
+  implementations of "is this address internal" is how one of them ends
+  up more permissive — and the permissive one is the one an attacker
+  picks.
+- **A refused destination is PERMANENT**
+  (`channel.ErrInternalDestination`, classified in webhook's `Send`).
+  Retrying re-resolves, so a transient classification would turn the
+  guard into a race an attacker wins by waiting. It also puts the reason
+  in the delivery log instead of five identical transport failures.
+- **`NewHTTPClient()` is guarded; `NewUnguardedHTTPClient()` is the
+  opt-out,** and the only production caller of the latter is Telegram,
+  whose base URL is a compiled-in constant with no SSRF surface. httptest
+  listens on loopback, which the guard refuses — so webhook's tests go
+  through one `newLocal` helper, and `TestDefaultClientRefusesLoopback`
+  exists to be the test that notices if the default ever drifts
+  unguarded. Everything else in that file would stay green.
+
+Both layers are mutation-covered on the shared definition, per
+`hack/mutation-check.py`'s layered-guard note: breaking
+`RefuseInternalIP` must turn BOTH the `channels` and `webhook` groups
+red, and if only one goes red, a layer has stopped using the shared
+predicate.
+
+Still open in P5, untouched: K8s telemetry provider (Workloads first),
+publisher outbox, backup missed-run detector, per-channel rate limiting,
+dead-man's switch.
 
 ## 3. P4 — observatory alerting engine, and what it needs from us
 
-Large, lands mostly in `sc-component-observatory`, and wants P0's live
-verification first — it is a new *publisher*, and shipping a publisher
-onto a pipe nothing has ever published through means debugging two
-unknowns at once.
+The next feature slice, now that P3 is dropped. Large, lands mostly in
+`sc-component-observatory`, and wants P0's live verification first — it
+is a new *publisher*, and shipping a publisher onto a pipe nothing has
+ever published through means debugging two unknowns at once.
 
 What it needs from *this* repo is small and worth getting right early:
 the event contract. §8.1 of the design asks for the event kind and
@@ -166,33 +207,6 @@ One mechanic to carry over rather than rediscover: Observatory's
 next to the token it guards — is skipped in silence, which cost
 Observatory two 401s and a ~30-line comment asserting the thing was
 impossible. That comment was wrong; the working pattern is in this repo.
-
-## 4. P5 — Kubernetes + hardening
-
-Unchanged from the design: K8s telemetry provider (Workloads first),
-publisher outbox, backup missed-run detector, per-channel rate limiting,
-dead-man's switch, webhook SSRF hardening.
-
-Of these, the **send-time SSRF re-check** is the one that is a live
-exposure rather than a feature gap, and it is in *this* repo.
-
-P2 shipped half of it already. `events.ValidateWebhookURL` refuses, at
-write time, a non-`https` scheme and a literal loopback / link-local /
-unspecified / private destination — the SPA accepting a webhook URL over
-HTTP is the textbook SSRF shape, and the interesting target is the cloud
-metadata endpoint. What is **not** closed is DNS rebinding: a hostname
-that resolves to a blocked address passes the write-time check, because
-at write time there is nothing but a name.
-
-The remaining work is a resolved-IP re-check inside the send path. It is
-deliberately cheap to do: `refuseInternalIP` was split out of
-`ValidateWebhookURL` precisely so the send-time check can call the *same*
-predicate, on the stated reasoning that two implementations of "is this
-address internal" is how one of them ends up more permissive than the
-other. Call it, don't reimplement it.
-
-Worth pulling forward out of P5 if P3 stalls on an SES prerequisite —
-it is small, it is security-relevant, and the groundwork is in place.
 
 ## Standing constraints
 

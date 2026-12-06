@@ -40,14 +40,20 @@ type Config struct {
 	Name   string
 	Token  string
 	ChatID string
-	Client *http.Client // nil → channel.NewHTTPClient()
+	Client *http.Client // nil → channel.NewUnguardedHTTPClient()
 }
 
 // New builds a Telegram channel.
 func New(cfg Config) *Channel {
 	c := cfg.Client
 	if c == nil {
-		c = channel.NewHTTPClient()
+		// UNGUARDED, unlike the webhook channel's default, and the
+		// reason is the destination: apiBase is a compiled-in constant,
+		// not something a request body can set, so there is no SSRF
+		// surface for the dialler guard to close here. Pointing a
+		// Telegram channel at the metadata endpoint would mean editing
+		// this file.
+		c = channel.NewUnguardedHTTPClient()
 	}
 	return &Channel{name: cfg.Name, token: cfg.Token, chatID: cfg.ChatID, client: c}
 }

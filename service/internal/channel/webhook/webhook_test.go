@@ -6,6 +6,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/simple-container-com/sc-component-notifier/service/internal/channel"
+	"github.com/simple-container-com/sc-component-notifier/service/internal/events"
 )
 
 var fixedNow = time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
@@ -55,6 +57,26 @@ func newServer(t *testing.T, status int, respBody string) (string, *capture) {
 	return srv.URL, cap
 }
 
+// newLocal builds a channel that may talk to an httptest server.
+//
+// Every test below needs this, and the reason is itself the point of the
+// send-time guard: httptest listens on LOOPBACK, and New's default
+// client refuses to dial loopback. So a test exercising signing or
+// payload shape has to opt out of the destination guard explicitly,
+// while the guard's own tests (TestSendToInternalAddressIsRefused,
+// TestDefaultClientRefusesLoopback) use the real default.
+//
+// This is the seam working as intended: a channel built the normal way
+// cannot reach anything internal, and a test that wants to has to say
+// so in one visible place.
+func newLocal(t *testing.T, cfg Config) *Channel {
+	t.Helper()
+	if cfg.Client == nil {
+		cfg.Client = channel.NewUnguardedHTTPClient()
+	}
+	return New(cfg)
+}
+
 // TestSignatureVerifiesAgainstReceiverSide is the contract: a receiver
 // recomputing the HMAC from the headers and the raw body must get the
 // same value. If the separator or the field order drifts, every receiver
@@ -62,7 +84,7 @@ func newServer(t *testing.T, status int, respBody string) (string, *capture) {
 // the inside.
 func TestSignatureVerifiesAgainstReceiverSide(t *testing.T) {
 	url, cap := newServer(t, 200, "")
-	ch := New(Config{
+	ch := newLocal(t, Config{
 		Name: "ims", URL: url, Secret: "shhh",
 		Now: func() time.Time { return fixedNow },
 	})
@@ -109,7 +131,7 @@ func TestTimestampIsFresh(t *testing.T) {
 	url, cap := newServer(t, 200, "")
 	// Event time well in the past; send time is now.
 	sendTime := time.Date(2026, 11, 23, 18, 30, 0, 0, time.UTC)
-	ch := New(Config{
+	ch := newLocal(t, Config{
 		Name: "ims", URL: url, Secret: "shhh",
 		Now: func() time.Time { return sendTime },
 	})
@@ -134,7 +156,7 @@ func TestTimestampIsFresh(t *testing.T) {
 // would look authenticated while proving nothing. Absent is honest.
 func TestNoSecretSendsNoSignature(t *testing.T) {
 	url, cap := newServer(t, 200, "")
-	ch := New(Config{Name: "local", URL: url}) // no secret
+	ch := newLocal(t, Config{Name: "local", URL: url}) // no secret
 
 	if err := ch.Send(context.Background(), testMessage()); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -153,7 +175,7 @@ func TestNoSecretSendsNoSignature(t *testing.T) {
 // rename is a breaking change and should fail here first.
 func TestPayloadContract(t *testing.T) {
 	url, cap := newServer(t, 200, "")
-	ch := New(Config{Name: "ims", URL: url, Now: func() time.Time { return fixedNow }})
+	ch := newLocal(t, Config{Name: "ims", URL: url, Now: func() time.Time { return fixedNow }})
 
 	if err := ch.Send(context.Background(), testMessage()); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -189,7 +211,7 @@ func TestPayloadContract(t *testing.T) {
 // to drop a replay before unmarshalling anything.
 func TestEventIDHeaderAllowsDedupeWithoutParsing(t *testing.T) {
 	url, cap := newServer(t, 200, "")
-	ch := New(Config{Name: "ims", URL: url})
+	ch := newLocal(t, Config{Name: "ims", URL: url})
 
 	if err := ch.Send(context.Background(), testMessage()); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -204,7 +226,7 @@ func TestEventIDHeaderAllowsDedupeWithoutParsing(t *testing.T) {
 // gets 403'd on the default Go UA.
 func TestSendUsesBrowserUserAgent(t *testing.T) {
 	url, cap := newServer(t, 200, "")
-	ch := New(Config{Name: "ims", URL: url})
+	ch := newLocal(t, Config{Name: "ims", URL: url})
 
 	if err := ch.Send(context.Background(), testMessage()); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -236,7 +258,7 @@ func TestPermanentVsRetryableStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			url, _ := newServer(t, tc.status, "nope")
-			ch := New(Config{Name: "ims", URL: url})
+			ch := newLocal(t, Config{Name: "ims", URL: url})
 			err := ch.Send(context.Background(), testMessage())
 			if err == nil {
 				t.Fatalf("status %d returned nil", tc.status)
@@ -254,7 +276,7 @@ func TestPermanentVsRetryableStatus(t *testing.T) {
 // TestMissingURLIsPermanent: never "degrade gracefully" on a mint/send
 // path — that is how a notifier ends up quietly not notifying.
 func TestMissingURLIsPermanent(t *testing.T) {
-	ch := New(Config{Name: "broken"})
+	ch := newLocal(t, Config{Name: "broken"})
 	err := ch.Send(context.Background(), testMessage())
 	if err == nil {
 		t.Fatal("a channel with no URL reported success")
@@ -273,7 +295,7 @@ func TestMissingURLIsPermanent(t *testing.T) {
 // nothing more.
 func TestHealthDoesNotProbeTheEndpoint(t *testing.T) {
 	url, cap := newServer(t, 500, "should never be called")
-	ch := New(Config{Name: "ims", URL: url, Secret: "s"})
+	ch := newLocal(t, Config{Name: "ims", URL: url, Secret: "s"})
 
 	if err := ch.Health(context.Background()); err != nil {
 		t.Fatalf("Health on a configured channel: %v", err)
@@ -290,7 +312,7 @@ func TestSendTransportErrorIsRetryable(t *testing.T) {
 	url := srv.URL
 	srv.Close() // nothing listening
 
-	ch := New(Config{Name: "ims", URL: url})
+	ch := newLocal(t, Config{Name: "ims", URL: url})
 	err := ch.Send(context.Background(), testMessage())
 	if err == nil {
 		t.Fatal("expected a transport error")
@@ -307,5 +329,97 @@ func TestSendTimeoutIsGenerous(t *testing.T) {
 	if channel.SendTimeout < 10*time.Second {
 		t.Errorf("SendTimeout = %s; a cold-start receiver needs ~15s (a 3s timeout lost real deliveries)",
 			channel.SendTimeout)
+	}
+}
+
+// TestSendToInternalAddressIsRefused is the send-time half of the SSRF
+// guard, exercised through Send with the DEFAULT client — the one
+// production uses.
+//
+// A literal internal IP is already refused at write time, so a channel
+// like this cannot be created through the SPA. It can still exist: a
+// managed channel from server.yaml does not go through
+// ValidateChannelRecord, and a record written before the write-time
+// check shipped is still in storage. The send path must refuse it
+// anyway, because "the other layer caught it" is not something this
+// layer can verify.
+func TestSendToInternalAddressIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, url, want string }{
+		{"cloud metadata endpoint", "https://169.254.169.254/latest/meta-data/", "link-local"},
+		{"loopback", "https://127.0.0.1:9/hook", "loopback"},
+		{"private", "https://10.0.0.5:9/hook", "private"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := New(Config{Name: "ims", URL: tc.url}) // default (guarded) client
+			err := ch.Send(context.Background(), testMessage())
+			if err == nil {
+				t.Fatalf("Send to %s succeeded", tc.url)
+			}
+			if !errors.Is(err, channel.ErrInternalDestination) {
+				t.Fatalf("error is not ErrInternalDestination, so the dialler guard is not what stopped it: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error does not say %q, so an operator cannot tell why: %v", tc.want, err)
+			}
+			// Permanent, or the queue re-resolves four more times and the
+			// guard becomes a race an attacker wins by waiting.
+			if !channel.IsPermanent(err) {
+				t.Errorf("a refused destination must not be retried: %v", err)
+			}
+		})
+	}
+}
+
+// TestSendRefusesAHostnameThatResolvesInternally is THE test for this
+// slice: the DNS-rebinding case that write-time validation cannot catch.
+//
+// `localhost` is a hostname, so events.ValidateWebhookURL accepts it —
+// asserted here rather than assumed, because the whole claim is that
+// one layer passes this and the other stops it. It then resolves to
+// 127.0.0.1, and the dialler sees the resolved address.
+//
+// A real attack uses a name whose own DNS server answers differently on
+// the second lookup. `localhost` is the same shape with no network and
+// no timing: a name that is fine to store and internal to dial.
+func TestSendRefusesAHostnameThatResolvesInternally(t *testing.T) {
+	const raw = "https://localhost:9/hook"
+
+	// Layer 1 passes. If this ever starts failing, the test below stops
+	// proving anything about rebinding — it would just be testing a
+	// URL that never gets stored.
+	if err := events.ValidateWebhookURL(raw); err != nil {
+		t.Fatalf("write-time validation refused %q (%v), so this is no longer the rebinding case", raw, err)
+	}
+
+	// Layer 2 refuses.
+	ch := New(Config{Name: "ims", URL: raw})
+	err := ch.Send(context.Background(), testMessage())
+	if err == nil {
+		t.Fatal("a hostname resolving to loopback was delivered to")
+	}
+	if !errors.Is(err, channel.ErrInternalDestination) {
+		t.Fatalf("refused for some other reason than the destination guard — a connection error here would pass "+
+			"this test while leaving rebinding open: %v", err)
+	}
+	if !channel.IsPermanent(err) {
+		t.Errorf("a refused destination must not be retried: %v", err)
+	}
+}
+
+// TestDefaultClientRefusesLoopback pins the DEFAULT, separately from any
+// message-shaped assertion.
+//
+// Every other test in this file opts out of the guard via newLocal, so
+// if New's default quietly became unguarded they would all still pass
+// and nothing above would notice. This is the test that notices.
+func TestDefaultClientRefusesLoopback(t *testing.T) {
+	url, cap := newServer(t, 200, "")
+	ch := New(Config{Name: "ims", URL: url}) // default client, loopback httptest
+
+	if err := ch.Send(context.Background(), testMessage()); err == nil {
+		t.Fatal("the default client delivered to a loopback address")
+	}
+	if cap.count != 0 {
+		t.Errorf("the request reached the server %d time(s): the guard ran too late to prevent delivery", cap.count)
 	}
 }

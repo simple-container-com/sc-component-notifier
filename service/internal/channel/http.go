@@ -3,10 +3,7 @@
 
 package channel
 
-import (
-	"net/http"
-	"time"
-)
+import "time"
 
 // UserAgent is sent on EVERY outbound request, and it impersonates a
 // browser on purpose.
@@ -33,8 +30,5 @@ const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 // this fleet calling another Lambda must budget for a cold start.
 const SendTimeout = 15 * time.Second
 
-// NewHTTPClient returns the client every channel implementation should
-// use for outbound delivery.
-func NewHTTPClient() *http.Client {
-	return &http.Client{Timeout: SendTimeout}
-}
+// The clients themselves live in dial.go, next to the destination guard
+// that is the only interesting thing about them.

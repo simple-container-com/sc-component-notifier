@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -147,7 +148,22 @@ func (c *Channel) Send(ctx context.Context, m channel.Message) error {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook channel %q POST %s: %w", c.name, c.url, err)
+		sendErr := fmt.Errorf("webhook channel %q POST %s: %w", c.name, c.url, err)
+		if errors.Is(err, channel.ErrInternalDestination) {
+			// The guarded dialler refused the resolved address. This is
+			// the DNS-rebinding case: the URL passed write-time
+			// validation because it is a hostname, and the name resolved
+			// to something internal by the time we sent.
+			//
+			// PERMANENT, not transient. Retrying re-resolves and may hit
+			// a public address on the next attempt, which would turn the
+			// guard into a race the attacker wins by retrying. Giving up
+			// immediately also puts the reason in the delivery log where
+			// an operator will see it, instead of five identical
+			// transport failures.
+			return channel.Permanent(sendErr)
+		}
+		return sendErr
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
