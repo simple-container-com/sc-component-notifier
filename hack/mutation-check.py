@@ -197,8 +197,13 @@ MUTATIONS = [
      'key := CooldownKey(ev.Source, "", ev.Kind)',
      "TestCooldownSuppressesFlapButNotSiblings", 1),
 
+    # The guard moved in the P1 routing slice: `matched` became
+    # eval.Targets, since the evaluator now decides the target set and
+    # RouteTable only acts on it. Same invariant either way — a fully
+    # filtered event must not start the cooldown, or one dropped event
+    # suppresses the next real one for 15m.
     ("events", "cooldown evaluated BEFORE the gates", ROUTER, EVENTS,
-     "if len(matched) == 0 {\n\t\treturn decisions, nil\n\t}",
+     "if len(eval.Targets) == 0 {\n\t\treturn decisions, nil\n\t}",
      "if false {\n\t\treturn decisions, nil\n\t}",
      "TestFullyFilteredEventDoesNotStartCooldown", 1),
 
@@ -523,10 +528,28 @@ MUTATIONS = [
      "\t\tif dup {", "\t\tif dup && false {",
      "TestEventsIngest_DuplicateIsAcceptedButNotRouted", 1),
 
+    # The read moved into resolveRouting in the P1 routing slice, and
+    # split in two: the plain RouteSource path (below) and the richer
+    # RoutingSource path (next entry), which is the one production takes.
+    # Both need a guard — an unreadable table swallowed here is a 202
+    # with nothing delivered, a notifier reporting success.
     ("ingest", "unreadable routes treated as an empty table", INGEST, API_PKG,
-     "\t\trules, err := routes.Routes(r.Context())\n\t\tif err != nil {",
-     "\t\trules, err := routes.Routes(r.Context())\n\t\tif err != nil && false {",
+     "\trules, err := routes.Routes(ctx)\n\tif err != nil {",
+     "\trules, err := routes.Routes(ctx)\n\tif err != nil && false {",
      "TestEventsIngest_UnreadableRoutesIsAnError", 1),
+
+    ("ingest", "unreadable routing table treated as an empty table", INGEST, API_PKG,
+     "\tif rs, ok := routes.(RoutingSource); ok {\n\t\treturn rs.Routing(ctx)\n\t}\n",
+     "\tif rs, ok := routes.(RoutingSource); ok {\n\t\ttable, _ := rs.Routing(ctx)\n\t\treturn table, nil\n\t}\n",
+     "TestEventsIngest_UnreadableRoutingTableIsAnError", 1),
+
+    # And the richer source must WIN. Degrading to per-channel rules
+    # would ignore a configured `defaults:` fallback — config the
+    # operator wrote, silently not in force.
+    ("ingest", "per-channel rules win over the routing table", INGEST, API_PKG,
+     "\tif rs, ok := routes.(RoutingSource); ok {",
+     "\tif rs, ok := routes.(RoutingSource); ok && false {",
+     "TestEventsIngest_PrefersTheRoutingTableOverPerChannelRules", 1),
 
     ("ingest", "event time left zero", INGEST, API_PKG,
      "\t\tif ev.At.IsZero() {", "\t\tif false {",

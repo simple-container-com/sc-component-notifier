@@ -235,9 +235,11 @@ func TestSeedRoutingPreservesCreatedAt(t *testing.T) {
 
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	stored := &events.RouteDocument{Routes: []events.RouteRecord{
-		{Name: "pager", Enabled: true, Channels: []string{"ops"}, Managed: true, CreatedAt: created,
+		{
+			Name: "pager", Enabled: true, Channels: []string{"ops"}, Managed: true, CreatedAt: created,
 			// Differs from the declaration, so the seed must rewrite it.
-			MinSeverity: channel.SeverityCritical},
+			MinSeverity: channel.SeverityCritical,
+		},
 	}}
 	if ok, err := f.store.PutRoutes(ctx, stored, -1); err != nil || !ok {
 		t.Fatalf("seed: (%v, %v)", ok, err)
@@ -490,8 +492,10 @@ func TestSeededManagedRoutesValidate(t *testing.T) {
 	ctx := context.Background()
 	declared := []ManagedRoute{
 		{Name: "pager", Enabled: true, Channels: []string{"ops"}, MinSeverity: channel.SeverityCritical, Stop: true},
-		{Name: "chat", Enabled: true, Channels: []string{"ops"}, MaxSeverity: channel.SeverityError, Cooldown: "2m",
-			Labels: map[string]string{"env": "prod"}},
+		{
+			Name: "chat", Enabled: true, Channels: []string{"ops"}, MaxSeverity: channel.SeverityError, Cooldown: "2m",
+			Labels: map[string]string{"env": "prod"},
+		},
 	}
 	f := newRoutingFixture(t, declared, &events.RoutingDefaults{Channel: "ops"}, telegramManaged("ops"))
 

@@ -43,6 +43,33 @@ func (l *okLogs) String() string {
 	return l.b.String()
 }
 
+// contains waits up to 5s for the child's logs to carry `want`.
+//
+// A plain String() check reads the buffer at the moment the HTTP
+// response arrived, and the log line is in a DIFFERENT process: the
+// child writes it to a pipe, and the parent's read of that pipe is not
+// ordered against the response the client already has. On an unloaded
+// machine the write wins every time; on a loaded CI runner it does not.
+// Observed on CI 2026-12-06 — TestProjectKey_Wire failed on "legacy
+// acceptance did not log the tenant" with the captured logs ending at
+// the /healthz line, while the request itself had passed auth exactly
+// as asserted one line earlier.
+//
+// 5s, because the only thing being waited for is a pipe flush; a real
+// missing log line costs the full 5s once rather than flaking forever.
+func (l *okLogs) contains(want string) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if strings.Contains(l.String(), want) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func okBuild(t *testing.T) string {
 	t.Helper()
 	if testing.Short() {

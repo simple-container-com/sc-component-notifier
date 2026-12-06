@@ -92,6 +92,7 @@ func (s *routingStub) ListChannels(context.Context) ([]*events.ChannelRecord, er
 
 // Routes / Routing make the same stub usable as the preview's source.
 func (s *routingStub) Routes(context.Context) ([]events.Route, error) { return s.table.Routes, nil }
+
 func (s *routingStub) Routing(context.Context) (events.Routing, error) {
 	return s.table, nil
 }
@@ -386,8 +387,10 @@ func TestRoutesPutValidates(t *testing.T) {
 		},
 		{
 			name: "inverted range",
-			rec: events.RouteRecord{Name: "r", Enabled: true, Channels: []string{"telegram"},
-				MinSeverity: channel.SeverityError, MaxSeverity: channel.SeverityInfo},
+			rec: events.RouteRecord{
+				Name: "r", Enabled: true, Channels: []string{"telegram"},
+				MinSeverity: channel.SeverityError, MaxSeverity: channel.SeverityInfo,
+			},
 			want: "can never match any event",
 		},
 		{
