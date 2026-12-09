@@ -223,6 +223,53 @@ func (s *FSStore) List(_ context.Context, prefix string) ([]StoredObject, error)
 	return out, nil
 }
 
+func (s *FSStore) HasObjects(ctx context.Context, prefix string) (bool, error) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	dir, _ := filepath.Split(prefix)
+	root := s.root
+	if dir != "" {
+		var err error
+		root, err = s.resolveKey(dir)
+		if err != nil {
+			return false, err
+		}
+	}
+	found := false
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(s.root, path)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(filepath.ToSlash(rel), prefix) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".tmp-") {
+			return nil
+		}
+		found = true
+		return filepath.SkipAll
+	})
+	if err != nil {
+		return false, fmt.Errorf("fs list %q: %w", prefix, err)
+	}
+	return found, nil
+}
+
 func (s *FSStore) listDir(dir string) ([]StoredObject, error) {
 	out := []StoredObject{}
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {

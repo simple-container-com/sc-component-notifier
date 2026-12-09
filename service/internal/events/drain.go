@@ -95,8 +95,17 @@ type DrainResult struct {
 // Every periodic job in this fleet is therefore an external schedule
 // hitting an endpoint that does the work synchronously.
 func (d *Drainer) Drain(ctx context.Context) (DrainResult, error) {
-	now := d.now().UTC()
+	// Idle ticks need no shared lock. Re-read under the lock when there
+	// is work: another drain may have delivered these rows in the gap.
+	pending, err := d.store.HasPending(ctx)
+	if err != nil {
+		return DrainResult{}, fmt.Errorf("check pending deliveries: %w", err)
+	}
+	if !pending {
+		return DrainResult{}, nil
+	}
 
+	now := d.now().UTC()
 	ok, err := d.store.AcquireTickLease(ctx, LeaseTTL, now)
 	if err != nil {
 		return DrainResult{}, fmt.Errorf("acquire tick lease: %w", err)
@@ -116,6 +125,10 @@ func (d *Drainer) Drain(ctx context.Context) (DrainResult, error) {
 	due, err := d.store.ListDue(ctx, now, BatchLimit)
 	if err != nil {
 		return DrainResult{}, fmt.Errorf("list due deliveries: %w", err)
+	}
+	if len(due) == 0 {
+		d.log.Infof("drain: found pending deliveries but none were due")
+		return DrainResult{}, nil
 	}
 
 	chans, err := d.channels(ctx)

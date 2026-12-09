@@ -30,6 +30,9 @@ type Store interface {
 	// GetDelivery reads one row by id.
 	GetDelivery(ctx context.Context, id string) (*Delivery, error)
 
+	// HasPending reports whether the pending prefix contains a row.
+	HasPending(ctx context.Context) (bool, error)
+
 	// ListDue returns rows that still need an attempt — i.e. those
 	// where DeliveredAt and GiveUpAt are both nil — oldest first, up to
 	// limit.
@@ -37,6 +40,8 @@ type Store interface {
 	// The filter is the store's job rather than the caller's because
 	// getting it wrong is what produced the 20-duplicate incident: a
 	// drain that re-reads terminal rows will re-send them.
+	// The caller holds the tick lease so the store can clean up any
+	// terminal rows left in the pending set.
 	ListDue(ctx context.Context, now time.Time, limit int) ([]*Delivery, error)
 
 	// ListDeliveries returns recent rows for the SPA, newest first,

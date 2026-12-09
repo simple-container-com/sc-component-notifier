@@ -36,6 +36,8 @@ type Store interface {
 	Put(ctx context.Context, path string, body io.Reader) (sizeBytes int64, err error)
 	Get(ctx context.Context, path string) (io.ReadCloser, error)
 	List(ctx context.Context, prefix string) ([]StoredObject, error)
+	// HasObjects checks for a matching key without reading object bodies.
+	HasObjects(ctx context.Context, prefix string) (bool, error)
 	Delete(ctx context.Context, path string) error
 	// Presign mints a time-limited URL for `path`. For S3 + GCS the URL
 	// is a full signed https:// URL. For FSStore (no external URL) the
@@ -219,6 +221,19 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]StoredObject, erro
 		result = append(result, so)
 	}
 	return result, nil
+}
+
+func (s *S3Store) HasObjects(ctx context.Context, prefix string) (bool, error) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	out, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.cfg.Bucket),
+		Prefix:  aws.String(prefix),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		return false, fmt.Errorf("s3 list %q: %w", prefix, err)
+	}
+	return len(out.Contents) != 0, nil
 }
 
 func (s *S3Store) Delete(ctx context.Context, path string) error {

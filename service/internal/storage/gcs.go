@@ -22,7 +22,7 @@ import (
 type gcsObjects interface {
 	write(ctx context.Context, name string, data []byte, ifAbsent bool) error
 	read(ctx context.Context, name string) ([]byte, error)
-	list(ctx context.Context, prefix string) ([]StoredObject, error)
+	list(ctx context.Context, prefix string, limit int) ([]StoredObject, error)
 	remove(ctx context.Context, name string) error
 }
 
@@ -82,7 +82,16 @@ func (s *GCSStore) Get(ctx context.Context, path string) (io.ReadCloser, error) 
 }
 
 func (s *GCSStore) List(ctx context.Context, prefix string) ([]StoredObject, error) {
-	out, err := s.obj.list(ctx, strings.TrimPrefix(prefix, "/"))
+	return s.list(ctx, prefix, 0)
+}
+
+func (s *GCSStore) HasObjects(ctx context.Context, prefix string) (bool, error) {
+	out, err := s.list(ctx, prefix, 1)
+	return len(out) != 0, err
+}
+
+func (s *GCSStore) list(ctx context.Context, prefix string, limit int) ([]StoredObject, error) {
+	out, err := s.obj.list(ctx, strings.TrimPrefix(prefix, "/"), limit)
 	if err != nil {
 		return nil, fmt.Errorf("gcs list %q: %w", prefix, err)
 	}
@@ -201,10 +210,11 @@ func (c *gcsClientObjects) read(ctx context.Context, name string) ([]byte, error
 	return data, mapGCSErr(err)
 }
 
-func (c *gcsClientObjects) list(ctx context.Context, prefix string) ([]StoredObject, error) {
+func (c *gcsClientObjects) list(ctx context.Context, prefix string, limit int) ([]StoredObject, error) {
 	it := c.b.Objects(ctx, &gcs.Query{Prefix: prefix})
+	it.PageInfo().MaxSize = limit
 	var out []StoredObject
-	for {
+	for limit == 0 || len(out) < limit {
 		a, err := it.Next()
 		if errors.Is(err, iterator.Done) {
 			return out, nil
@@ -214,6 +224,7 @@ func (c *gcsClientObjects) list(ctx context.Context, prefix string) ([]StoredObj
 		}
 		out = append(out, StoredObject{Path: a.Name, Size: a.Size, ModifiedAt: a.Updated})
 	}
+	return out, nil
 }
 
 func (c *gcsClientObjects) remove(ctx context.Context, name string) error {

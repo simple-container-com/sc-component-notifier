@@ -222,12 +222,8 @@ func (s *MongoStore) Get(ctx context.Context, path string) (io.ReadCloser, error
 func (s *MongoStore) List(ctx context.Context, prefix string) ([]StoredObject, error) {
 	prefix = strings.TrimPrefix(prefix, "/")
 	coll := s.collectionFor(prefix)
-	filter := bson.M{}
-	if prefix != "" {
-		filter = bson.M{"_id": bson.M{"$regex": "^" + regexp.QuoteMeta(prefix)}}
-	}
 	opts := options.Find().SetProjection(bson.M{"_id": 1, "body": 1, "updatedAt": 1})
-	cur, err := coll.Find(ctx, filter, opts)
+	cur, err := coll.Find(ctx, mongoPrefixFilter(prefix), opts)
 	if err != nil {
 		return nil, fmt.Errorf("storage.MongoStore.List %q: %w", prefix, err)
 	}
@@ -248,6 +244,26 @@ func (s *MongoStore) List(ctx context.Context, prefix string) ([]StoredObject, e
 		return nil, fmt.Errorf("storage.MongoStore.List %q: cursor: %w", prefix, err)
 	}
 	return out, nil
+}
+
+func (s *MongoStore) HasObjects(ctx context.Context, prefix string) (bool, error) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	opts := options.FindOne().SetProjection(bson.M{"_id": 1})
+	err := s.collectionFor(prefix).FindOne(ctx, mongoPrefixFilter(prefix), opts).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("storage.MongoStore.HasObjects %q: %w", prefix, err)
+	}
+	return true, nil
+}
+
+func mongoPrefixFilter(prefix string) bson.M {
+	if prefix == "" {
+		return bson.M{}
+	}
+	return bson.M{"_id": bson.M{"$regex": "^" + regexp.QuoteMeta(prefix)}}
 }
 
 // Delete removes one key. Missing → ErrNotFound, matching S3Store /
