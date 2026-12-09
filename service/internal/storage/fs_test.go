@@ -131,6 +131,39 @@ func TestFSStore_ListByPrefix(t *testing.T) {
 	if len(rows) != 1 || !strings.HasSuffix(rows[0].Path, "two.txt") {
 		t.Errorf("List basename-partial a/t: got %v", rows)
 	}
+	for prefix, want := range map[string]bool{"/a/": true, "a/t": true, "a/z": false, "a/one.txt/": false} {
+		if found, err := s.HasObjects(t.Context(), prefix); err != nil || found != want {
+			t.Errorf("HasObjects(%q) = %v, %v, want %v", prefix, found, err, want)
+		}
+	}
+}
+
+func TestFSStoreHasObjectsMissingDirectory(t *testing.T) {
+	s, err := NewFSStore(t.Context(), FSConfig{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.HasObjects(t.Context(), "missing/nested/"); err != nil || found {
+		t.Fatalf("HasObjects on missing directory = %v, %v, want false, nil", found, err)
+	}
+}
+
+func TestFSStoreHasObjectsIgnoresTemporaryFiles(t *testing.T) {
+	root := t.TempDir()
+	s, err := NewFSStore(t.Context(), FSConfig{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(root, "pending")
+	if err := os.Mkdir(pending, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pending, ".tmp-in-flight"), []byte("upload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.HasObjects(t.Context(), "pending/"); err != nil || found {
+		t.Fatalf("HasObjects with only a temporary file = %v, %v, want false, nil", found, err)
+	}
 }
 
 func TestFSStore_Delete(t *testing.T) {

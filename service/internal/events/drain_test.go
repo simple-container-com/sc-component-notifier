@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -75,6 +77,149 @@ func drainerFor(st Store, chans map[string]channel.Channel, now time.Time) *Drai
 		Channels: func(context.Context) (map[string]channel.Channel, error) { return chans, nil },
 		Now:      func() time.Time { return now },
 	})
+}
+
+type drainStorageTrace struct {
+	*storage.InMemoryStore
+	calls      []string
+	onLeasePut func(context.Context)
+}
+
+func (s *drainStorageTrace) HasObjects(ctx context.Context, prefix string) (bool, error) {
+	s.calls = append(s.calls, "check "+prefix)
+	return s.InMemoryStore.HasObjects(ctx, prefix)
+}
+
+func (s *drainStorageTrace) Get(ctx context.Context, path string) (io.ReadCloser, error) {
+	s.calls = append(s.calls, "get "+path)
+	return s.InMemoryStore.Get(ctx, path)
+}
+
+func (s *drainStorageTrace) List(ctx context.Context, prefix string) ([]storage.StoredObject, error) {
+	s.calls = append(s.calls, "list "+prefix)
+	return s.InMemoryStore.List(ctx, prefix)
+}
+
+func (s *drainStorageTrace) PutIfAbsent(ctx context.Context, path string, body []byte) (bool, error) {
+	s.calls = append(s.calls, "put "+path)
+	ok, err := s.InMemoryStore.PutIfAbsent(ctx, path, body)
+	if ok && err == nil && path == keyTickLease && s.onLeasePut != nil {
+		s.onLeasePut(ctx)
+	}
+	return ok, err
+}
+
+func (s *drainStorageTrace) Delete(ctx context.Context, path string) error {
+	s.calls = append(s.calls, "delete "+path)
+	return s.InMemoryStore.Delete(ctx, path)
+}
+
+func TestIdleDrainDoesNotWriteLease(t *testing.T) {
+	trace := &drainStorageTrace{InMemoryStore: storage.NewInMemoryStore()}
+	st := NewBlobStore(trace, "")
+	res, err := drainerFor(st, nil, time.Now()).Drain(t.Context())
+	if err != nil || res != (DrainResult{}) || !slices.Equal(trace.calls, []string{"check " + prefixDeliveryPending}) {
+		t.Fatalf("idle drain: result=%+v err=%v storage calls=%v", res, err, trace.calls)
+	}
+}
+
+type drainInfoLog struct {
+	nopLogger
+	messages []string
+}
+
+func (l *drainInfoLog) Infof(format string, args ...any) {
+	l.messages = append(l.messages, fmt.Sprintf(format, args...))
+}
+
+func TestDrainCleansTerminalPendingRow(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	trace := &drainStorageTrace{InMemoryStore: storage.NewInMemoryStore()}
+	st := NewBlobStore(trace, "")
+	row := &Delivery{ID: "sent", Channel: "ops", DeliveredAt: &now}
+	if err := st.PutDelivery(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	// Model a leftover pending copy after the terminal record was saved.
+	if err := st.putJSON(ctx, st.pendingKey(row.ID), row); err != nil {
+		t.Fatal(err)
+	}
+	trace.calls = nil
+	log := &drainInfoLog{}
+	d := NewDrainer(DrainerConfig{
+		Store: st,
+		Log:   log,
+		Channels: func(context.Context) (map[string]channel.Channel, error) {
+			return nil, errors.New("terminal delivery must not resolve channels")
+		},
+		Now: func() time.Time { return now },
+	})
+	res, err := d.Drain(ctx)
+	want := []string{"check " + prefixDeliveryPending, "get " + keyTickLease, "put " + keyTickLease,
+		"list " + prefixDeliveryPending, "get " + st.pendingKey(row.ID),
+		"delete " + st.pendingKey(row.ID), "delete " + keyTickLease}
+	if err != nil || res != (DrainResult{}) || !slices.Equal(trace.calls, want) {
+		t.Fatalf("clean terminal row: result=%+v err=%v storage calls=%v", res, err, trace.calls)
+	}
+
+	trace.calls = nil
+	res, err = d.Drain(ctx)
+	if err != nil || res != (DrainResult{}) || !slices.Equal(trace.calls, []string{"check " + prefixDeliveryPending}) {
+		t.Fatalf("drain after cleanup: result=%+v err=%v storage calls=%v", res, err, trace.calls)
+	}
+	if len(log.messages) != 1 || !strings.Contains(log.messages[0], "none were due") {
+		t.Errorf("wanted one log for the terminal-only tick, got %v", log.messages)
+	}
+	stored, err := st.GetDelivery(ctx, row.ID)
+	if err != nil || !stored.Done() {
+		t.Fatalf("terminal record after cleanup: row=%+v err=%v", stored, err)
+	}
+}
+
+func TestDrainSkipsHeldLeaseWithPendingRows(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	trace := &drainStorageTrace{InMemoryStore: storage.NewInMemoryStore()}
+	st := NewBlobStore(trace, "")
+	if err := st.PutDelivery(ctx, &Delivery{ID: "pending", Channel: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.AcquireTickLease(ctx, LeaseTTL, now); !ok || err != nil {
+		t.Fatalf("first drain acquire: %v, %v", ok, err)
+	}
+	trace.calls = nil
+	res, err := drainerFor(st, nil, now).Drain(ctx)
+	want := []string{"check " + prefixDeliveryPending, "get " + keyTickLease}
+	if err != nil || res != (DrainResult{Skipped: true}) || !slices.Equal(trace.calls, want) {
+		t.Fatalf("contending drain: result=%+v err=%v storage calls=%v", res, err, trace.calls)
+	}
+}
+
+func TestDrainReListsWhenPendingRowDisappears(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	trace := &drainStorageTrace{InMemoryStore: storage.NewInMemoryStore()}
+	st := NewBlobStore(trace, "")
+	if err := st.PutDelivery(ctx, &Delivery{ID: "pending", Channel: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	trace.onLeasePut = func(ctx context.Context) {
+		if err := trace.InMemoryStore.Delete(ctx, st.pendingKey("pending")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trace.calls = nil
+	d := NewDrainer(DrainerConfig{
+		Store: st,
+		Channels: func(context.Context) (map[string]channel.Channel, error) {
+			return nil, errors.New("empty queue must not resolve channels")
+		},
+		Now: func() time.Time { return now },
+	})
+	res, err := d.Drain(ctx)
+	want := []string{"check " + prefixDeliveryPending, "get " + keyTickLease, "put " + keyTickLease,
+		"list " + prefixDeliveryPending, "delete " + keyTickLease}
+	if err != nil || res != (DrainResult{}) || !slices.Equal(trace.calls, want) {
+		t.Fatalf("row disappeared: result=%+v err=%v storage calls=%v", res, err, trace.calls)
+	}
 }
 
 // TestSeverityGateDropsInfoByDefault is the forge-notifier scar as a

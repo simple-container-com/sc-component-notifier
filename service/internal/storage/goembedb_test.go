@@ -189,6 +189,11 @@ func TestMongoStore_List(t *testing.T) {
 	if len(pending) != 2 {
 		t.Fatalf("List pending: got %d, want 2 (%+v)", len(pending), pending)
 	}
+	for prefix, want := range map[string]bool{"/deliveries/pending/": true, "deliveries/pending/missing": false} {
+		if found, err := st.HasObjects(ctx, prefix); err != nil || found != want {
+			t.Errorf("HasObjects(%q) = %v, %v, want %v", prefix, found, err, want)
+		}
+	}
 
 	done, err := st.List(ctx, "deliveries/done/")
 	if err != nil {

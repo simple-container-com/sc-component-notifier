@@ -22,10 +22,9 @@ import (
 // Key layout inside the referenced storage resource.
 //
 // Deliveries are split pending/ vs done/ rather than kept in one prefix
-// with a status field, because ListDue runs on EVERY tick: a single
-// prefix would make the drain's cost grow with total history forever,
-// and the drain is the one code path that must stay cheap. A terminal
-// row is MOVED, not deleted — the SPA reads both prefixes.
+// with a status field, so each tick checks pending rows without scanning
+// delivery history. Terminal rows move to done/ and the SPA reads both
+// prefixes.
 const (
 	prefixEvents          = "events/"
 	prefixDeliveryPending = "deliveries/pending/"
@@ -184,7 +183,12 @@ func (b *BlobStore) GetDelivery(ctx context.Context, id string) (*Delivery, erro
 	return &d, nil
 }
 
-// ListDue returns rows still needing an attempt, oldest first.
+func (b *BlobStore) HasPending(ctx context.Context) (bool, error) {
+	return b.st.HasObjects(ctx, b.key(prefixDeliveryPending))
+}
+
+// ListDue returns rows still needing an attempt, oldest first, and
+// retries cleanup of terminal rows left in pending/ by PutDelivery.
 func (b *BlobStore) ListDue(ctx context.Context, _ time.Time, limit int) ([]*Delivery, error) {
 	objs, err := b.st.List(ctx, b.key(prefixDeliveryPending))
 	if err != nil {
@@ -201,6 +205,9 @@ func (b *BlobStore) ListDue(ctx context.Context, _ time.Time, limit int) ([]*Del
 			continue
 		}
 		if d.Done() {
+			// PutDelivery writes done/ before removing the pending copy.
+			// Retry the best-effort delete under the tick lease.
+			_ = b.st.Delete(ctx, o.Path)
 			continue
 		}
 		out = append(out, &d)

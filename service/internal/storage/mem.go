@@ -75,6 +75,18 @@ func (s *InMemoryStore) List(_ context.Context, prefix string) ([]StoredObject, 
 	return out, nil
 }
 
+func (s *InMemoryStore) HasObjects(_ context.Context, prefix string) (bool, error) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for key := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *InMemoryStore) Delete(_ context.Context, path string) error {
 	path = strings.TrimPrefix(path, "/")
 	s.mu.Lock()

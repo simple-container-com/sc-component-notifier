@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 
 	gcs "cloud.google.com/go/storage"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 )
 
 type fakeGCSObjects struct {
@@ -45,7 +48,7 @@ func (f *fakeGCSObjects) read(_ context.Context, name string) ([]byte, error) {
 	return d, nil
 }
 
-func (f *fakeGCSObjects) list(_ context.Context, prefix string) ([]StoredObject, error) {
+func (f *fakeGCSObjects) list(_ context.Context, prefix string, limit int) ([]StoredObject, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []StoredObject
@@ -55,6 +58,9 @@ func (f *fakeGCSObjects) list(_ context.Context, prefix string) ([]StoredObject,
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }
 
@@ -99,6 +105,38 @@ func TestGCSStoreRoundTrip(t *testing.T) {
 	}
 	if _, err := s.Presign(ctx, "x", time.Minute); err == nil {
 		t.Fatal("presign must fail loudly rather than return an unusable URL")
+	}
+}
+
+func TestGCSHasObjectsListsOneKey(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[{"name":"tenant/deliveries/pending/1.json"}],"nextPageToken":"more"}`)
+	}))
+	defer srv.Close()
+	ctx := t.Context()
+	client, err := gcs.NewClient(ctx, option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s := &GCSStore{obj: &gcsClientObjects{b: client.Bucket("b")}}
+
+	found, err := s.HasObjects(ctx, "/tenant/deliveries/pending/")
+	if !found || err != nil {
+		t.Fatalf("HasObjects = %v, %v", found, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 1 || !strings.HasPrefix(requests[0], "GET /b/b/o?") ||
+		!strings.Contains(requests[0], "maxResults=1") ||
+		!strings.Contains(requests[0], "prefix=tenant%2Fdeliveries%2Fpending%2F") {
+		t.Fatalf("want one prefix LIST with maxResults=1, got %v", requests)
 	}
 }
 
