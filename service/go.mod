@@ -14,7 +14,7 @@ go 1.27.3
 // its `main` red on the first commit of this adoption with
 // USE_GOEMBEDB still defaulted off: the flag cannot gate a dependency
 // the module graph needs to resolve. See README.md §Storage.
-replace github.com/FerretDB/FerretDB => github.com/simple-container-com/go-embedb v0.0.0-20261201183837-307ca5ba0196
+replace github.com/FerretDB/FerretDB => github.com/simple-container-com/go-embedb v0.0.0-20261209173447-16146f94f5fd
 
 require (
 	cloud.google.com/go/storage v1.71.1
