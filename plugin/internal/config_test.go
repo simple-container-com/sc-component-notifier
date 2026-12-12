@@ -85,13 +85,38 @@ func TestDependencyEndpointURLWinsOverIngressHostname(t *testing.T) {
 		"the live endpoint must beat the DNS name, and the trailing slash must be stripped")
 }
 
-func TestDependencyEndpointFallsBackToDeployedService(t *testing.T) {
+// A sibling component that published its own `_endpoint_url` must not be
+// mistaken for the notifier, whatever the sort order of the two names.
+func TestDependencyEndpointIgnoresSiblingComponents(t *testing.T) {
+	RegisterTestingT(t)
+
+	params := pApi.ProvisionParams{ResourceOutputs: depOutputs("my-notifier", map[string]any{
+		"_endpoint_url": "http://my-notifier.ns.svc:8080",
+	})}
+	for name, out := range depOutputs("a-backup", map[string]any{"_endpoint_url": "http://a-backup.ns.svc:8080"}) {
+		params.ResourceOutputs[name] = out
+	}
+
+	p := NewProcessor(ProcessorConfig{})
+	url, err := p.readServiceURL(inputWith(map[string]any{}), params)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(url).To(Equal("http://my-notifier.ns.svc:8080"),
+		"a-backup sorts first; its endpoint is not the notifier's")
+
+	// With only the sibling published, the notifier's URL is unresolved
+	// rather than borrowed.
+	only := pApi.ProvisionParams{ResourceOutputs: depOutputs("a-backup", map[string]any{"_endpoint_url": "http://a-backup.ns.svc:8080"})}
+	_, err = p.readServiceURL(inputWith(map[string]any{}), only)
+	Expect(err).To(HaveOccurred())
+}
+
+func TestDependencyEndpointFallsBackToServiceURLExport(t *testing.T) {
 	RegisterTestingT(t)
 
 	p := NewProcessor(ProcessorConfig{})
 	url, err := p.readServiceURL(inputWith(map[string]any{}), pApi.ProvisionParams{
 		ResourceOutputs: depOutputs("my-notifier", map[string]any{
-			"_deployed_service": "abc123.lambda-url.eu-central-1.on.aws",
+			"my-notifier-service-url": "abc123.lambda-url.eu-central-1.on.aws",
 		}),
 	})
 	Expect(err).ToNot(HaveOccurred())

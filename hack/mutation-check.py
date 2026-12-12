@@ -818,8 +818,8 @@ MUTATIONS = [
     # dependency-output fixture the way the bus builds one. This entry
     # exists so re-introducing the same assertion cannot go unnoticed.
     ("plugin", "dependency outputs read off the pointer, not .Ref", PLG_CONFIG, PLUGIN_PKG,
-     "\t\tswitch ref := out.Ref.(type) {\n\t\tcase *api.PluginResourceOutput:",
-     "\t\tswitch ref := any(out).(type) {\n\t\tcase *api.PluginResourceOutput:",
+     "\tswitch ref := out.Ref.(type) {\n\tcase *api.PluginResourceOutput:",
+     "\tswitch ref := any(out).(type) {\n\tcase *api.PluginResourceOutput:",
      "TestDependencyEndpointURLWinsOverIngressHostname", 1),
 
     # Trimming slashes BEFORE whitespace is a no-op on a value with a
@@ -836,7 +836,7 @@ MUTATIONS = [
     # incident, which is the whole reason this component exists.
     ("plugin", "unresolvable service URL defaults instead of failing", PLG_CONFIG, PLUGIN_PKG,
      '\treturn "", errors.New(\n'
-     '\t\t"cannot resolve the notifier service URL: no `_endpoint_url`/`_deployed_service` in the dependency outputs '
+     '\t\t"cannot resolve the notifier service URL: no `_endpoint_url`/`<name>-service-url` in the component\'s own dependency outputs '
      'and no `config.ingress.hostname` on the component",\n\t)',
      '\treturn "https://notifier.invalid", nil',
      "TestUnresolvableServiceURLFailsAndNamesBothOptions", 1),

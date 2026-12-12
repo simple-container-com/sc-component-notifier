@@ -5,7 +5,6 @@ package notifier
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -74,7 +73,7 @@ func (p *Processor) readSigningKey(input api.ResourceInput) (string, error) {
 //
 // Cascade, in order of trustworthiness:
 //
-//  1. `_endpoint_url` / `_deployed_service` from the dependency outputs
+//  1. `_endpoint_url` / `<name>-service-url` from this component's OWN dependency outputs
 //     SC core's Path A sidecar publishes after dispatching the compute
 //     template. This is the real, live URL.
 //  2. `ingress.hostname` off the component config. Correct once DNS has
@@ -97,8 +96,11 @@ func (p *Processor) readServiceURL(input api.ResourceInput, params pApi.Provisio
 	// lookup silently stops matching and the ingress.hostname fallback
 	// below takes over, which is a degraded-but-working outcome rather
 	// than a failure.
-	for _, key := range []string{"_endpoint_url", "_deployed_service"} {
-		if u := lookupDepString(params, key); u != "" {
+	// `_deployed_service` is deliberately not read: SC core injects it into the
+	// SHARED outputs map while provisioning whichever component dispatched last,
+	// so in a parent stack with several components it names a sibling's service.
+	for _, key := range []string{"_endpoint_url", ServiceURLExport(input.Descriptor.Name)} {
+		if u := lookupDepString(params, input.Descriptor.Name, key); u != "" {
 			return normalizeURL(u), nil
 		}
 	}
@@ -108,12 +110,12 @@ func (p *Processor) readServiceURL(input api.ResourceInput, params pApi.Provisio
 		}
 	}
 	return "", errors.New(
-		"cannot resolve the notifier service URL: no `_endpoint_url`/`_deployed_service` in the dependency outputs and no `config.ingress.hostname` on the component",
+		"cannot resolve the notifier service URL: no `_endpoint_url`/`<name>-service-url` in the component's own dependency outputs and no `config.ingress.hostname` on the component",
 	)
 }
 
-// lookupDepString searches the sibling-resource outputs for a string
-// value under `key`, across every resource that published one.
+// lookupDepString reads a string output named `key` off ONE resource's
+// outputs: the notifier component this call is resolving (`owner`).
 //
 // The published values are NOT on the `*api.ResourceOutput` itself —
 // that type is `struct{ Ref any }` and nothing else. A plugin-owned
@@ -132,34 +134,29 @@ func (p *Processor) readServiceURL(input api.ResourceInput, params pApi.Provisio
 // (non-plugin) resource may put its own typed output there, and a plain
 // map is what a hand-built test fixture is most likely to carry.
 //
-// Resource names are visited in sorted order. Go map iteration is
-// randomised, so when two dependencies both publish the key an
-// unsorted walk picks a different one per run — i.e. a publisher that
-// posts events to a different notifier on every provision, with
-// nothing in the diff to explain it.
-func lookupDepString(params pApi.ProvisionParams, key string) string {
-	names := make([]string, 0, len(params.ResourceOutputs))
-	for name := range params.ResourceOutputs {
-		names = append(names, name)
+// Only `owner`'s own outputs are read. This used to walk every sibling
+// in sorted order and return the first `_endpoint_url`; once a second
+// component (sc-backup, sc-observatory) shared the parent stack and had
+// published its own, a publisher was handed THAT component's URL as its
+// notifier — SC_NOTIFY_URL pointing at the backup service, every event
+// refused with a 401 for a token signed by a different key. Found live on
+// bunker (2026-12-12): observatory resolved "bunker-backup" because it
+// sorts before "bunker-notifier".
+func lookupDepString(params pApi.ProvisionParams, owner, key string) string {
+	out := params.ResourceOutputs[owner]
+	if out == nil || out.Ref == nil {
+		return ""
 	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		out := params.ResourceOutputs[name]
-		if out == nil || out.Ref == nil {
-			continue
+	switch ref := out.Ref.(type) {
+	case *api.PluginResourceOutput:
+		if v, found := ref.Lookup(key); found {
+			if s, ok := v.Value.(string); ok && s != "" {
+				return s
+			}
 		}
-		switch ref := out.Ref.(type) {
-		case *api.PluginResourceOutput:
-			if v, found := ref.Lookup(key); found {
-				if s, ok := v.Value.(string); ok && s != "" {
-					return s
-				}
-			}
-		case map[string]any:
-			if v, ok := ref[key].(string); ok && v != "" {
-				return v
-			}
+	case map[string]any:
+		if v, ok := ref[key].(string); ok && v != "" {
+			return v
 		}
 	}
 	return ""
