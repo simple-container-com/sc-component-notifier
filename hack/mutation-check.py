@@ -994,16 +994,16 @@ MUTATIONS = [
     # notifier's Lambda does not exist yet, so every publisher in the stack
     # fails — including on the provision that creates the notifier.
     ("plugin", "registration failure fails the deploy again", PLG_COMPUTE, PLUGIN_PKG,
-     "\tif err := p.pushRegister(ctx.Context(), serviceURL, registerToken, record); err != nil {\n"
-     "\t\tif p.cfg.Progress != nil {\n"
-     "\t\t\tp.cfg.Progress.Error(\"compute-process\", fmt.Sprintf(\n"
-     "\t\t\t\t\"tenant %q not pre-registered at %s after %d attempts: %v — wiring injected anyway; "
+     "\t\tif err := p.pushRegister(ctx.Context(), registrationURL, registerToken, record); err != nil {\n"
+     "\t\t\tif p.cfg.Progress != nil {\n"
+     "\t\t\t\tp.cfg.Progress.Error(\"compute-process\", fmt.Sprintf(\n"
+     "\t\t\t\t\t\"tenant %q not pre-registered at %s after %d attempts: %v — wiring injected anyway; "
      "the tenant row is created on its first event\",\n"
-     "\t\t\t\tstackName, serviceURL, maxAttempts, err,\n"
-     "\t\t\t))\n\t\t}\n\t} else if p.cfg.Progress != nil {\n"
-     "\t\tp.cfg.Progress.Info(\"compute-process\", fmt.Sprintf(\"registered tenant %q at %s\", stackName, serviceURL))\n\t}",
-     "\tif err := p.pushRegister(ctx.Context(), serviceURL, registerToken, record); err != nil {\n"
-     "\t\treturn nil, err\n\t}",
+     "\t\t\t\t\tstackName, serviceURL, maxAttempts, err,\n"
+     "\t\t\t\t))\n\t\t\t}\n\t\t} else if p.cfg.Progress != nil {\n"
+     "\t\t\tp.cfg.Progress.Info(\"compute-process\", fmt.Sprintf(\"registered tenant %q at %s\", stackName, serviceURL))\n\t\t}",
+     "\t\tif err := p.pushRegister(ctx.Context(), registrationURL, registerToken, record); err != nil {\n"
+     "\t\t\treturn nil, err\n\t\t}",
      "TestRegistrationFailureStillInjectsWiring", 1),
 
     # The other side of that line, and the one that must NOT soften:
