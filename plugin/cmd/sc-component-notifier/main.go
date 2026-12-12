@@ -497,6 +497,9 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				"encryptionKey", "previousEncryptionKeys",
 				// Also accept master-signed tenant tokens. Provision-only.
 				"acceptLegacyTenantKey",
+				// Optional short-lived kubectl tunnel for tenant registration
+				// when the service URL is ClusterIP-only.
+				"registrationKubeconfig",
 				// Deregister a publisher when its stack is destroyed
 				// (default true). Read at PreDestroy, so not provision-only.
 				"deregisterOnDestroy",

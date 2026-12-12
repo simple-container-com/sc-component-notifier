@@ -224,15 +224,23 @@ func (p *Processor) Process(ctx *sdk.Context, _ api.Stack, input api.ResourceInp
 	// with no URL or no token can never alert anyone, and a notifier that
 	// silently does not notify is the worst outcome available. A publisher
 	// that is merely not yet listed can.
-	if err := p.pushRegister(ctx.Context(), serviceURL, registerToken, record); err != nil {
+	registrationURL, closeTunnel, tunnelErr := registrationURLForCompute(ctx.Context(), configRaw(input), serviceURL)
+	if tunnelErr != nil {
 		if p.cfg.Progress != nil {
-			p.cfg.Progress.Error("compute-process", fmt.Sprintf(
-				"tenant %q not pre-registered at %s after %d attempts: %v — wiring injected anyway; the tenant row is created on its first event",
-				stackName, serviceURL, maxAttempts, err,
-			))
+			p.cfg.Progress.Error("compute-process", fmt.Sprintf("tenant %q registration tunnel could not be opened: %v — wiring injected anyway; the tenant row is created on its first event", stackName, tunnelErr))
 		}
-	} else if p.cfg.Progress != nil {
-		p.cfg.Progress.Info("compute-process", fmt.Sprintf("registered tenant %q at %s", stackName, serviceURL))
+	} else {
+		defer closeTunnel()
+		if err := p.pushRegister(ctx.Context(), registrationURL, registerToken, record); err != nil {
+			if p.cfg.Progress != nil {
+				p.cfg.Progress.Error("compute-process", fmt.Sprintf(
+					"tenant %q not pre-registered at %s after %d attempts: %v — wiring injected anyway; the tenant row is created on its first event",
+					stackName, serviceURL, maxAttempts, err,
+				))
+			}
+		} else if p.cfg.Progress != nil {
+			p.cfg.Progress.Info("compute-process", fmt.Sprintf("registered tenant %q at %s", stackName, serviceURL))
+		}
 	}
 
 	return &api.ResourceOutput{Ref: sdk.String(fmt.Sprintf("notifier-compute:%s:%s", resType, resName)).ToStringOutput()}, nil
