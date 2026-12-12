@@ -551,6 +551,24 @@ func main() {
 	// the runtime's business here, and handing a cancellable ctx to the
 	// SDK would end the process on the first signal Lambda sends during
 	// a freeze.
+	// On a long-lived process (a Kubernetes pod) nothing external calls the
+	// delivery tick, and a frozen-goroutine hazard that rules out an in-process
+	// ticker on Lambda does not exist. Opt-in, so a Lambda deploy is unchanged.
+	if every, terr := tickInterval(); terr != nil {
+		slog.Error("NOTIFIER_TICK_INTERVAL is invalid", "err", terr)
+		os.Exit(2)
+	} else if every > 0 {
+		go runDeliveryTicker(ctx, every, func(tctx context.Context) error {
+			if replicationTick != nil {
+				if rerr := replicationTick(tctx); rerr != nil {
+					slog.Warn("delivery ticker: replication tick failed", "err", rerr)
+				}
+			}
+			_, derr := drainer.Drain(tctx)
+			return derr
+		})
+	}
+
 	svc, err := sdkservice.New(context.Background(), sdkservice.WithVanillaHandler(mux))
 	if err != nil {
 		slog.Error("sdkservice init failed", "err", err)

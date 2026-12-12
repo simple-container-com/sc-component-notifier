@@ -257,6 +257,24 @@ var componentDefaultsJSON = func() []byte {
 			},
 		},
 	}
+	// On a Kubernetes template every Lambda/Cloud Run default above is wrong:
+	// there is no AWS bucket, no IAM role, no EventBridge rule. The service
+	// keeps its queue in go-embedb (SQLite) on a persistent volume, drains it
+	// from an in-process ticker, and serves plain HTTP. Applied by SC core on top
+	// of the base defaults when `deployTo` resolves to one of these template
+	// types; an explicit null removes a base key. The operator's own config still
+	// wins over all of it.
+	kubeDefaults := kubernetesTemplateDefaults()
+	// k3s ships exactly one storage class, local-path. SC's own fallback
+	// (standard-rwo) is GKE's and would leave the claim Pending forever here.
+	k3sDefaults := kubernetesTemplateDefaults()
+	k3sDefaults["volumes"] = []any{
+		map[string]any{"name": "data", "mountPath": "/data", "storage": "1Gi", "accessModes": []any{"ReadWriteOnce"}, "storageClassName": "local-path"},
+	}
+	defaults[templateDefaultsKey] = map[string]any{
+		"k3s-cloudrun":        k3sDefaults,
+		"kubernetes-cloudrun": kubeDefaults,
+	}
 	// The service image this plugin version ships with; see
 	// [defaultImage]. Omitted for an unstamped build.
 	if img := defaultImage(); img != "" {
@@ -466,6 +484,9 @@ func (p *notifierPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) 
 				// being refused here and accepted next door. Read by
 				// the template plugin, not by this one.
 				"legacyResourceNames",
+				// Kubernetes workload shape (k3s-cloudrun / kubernetes-cloudrun).
+				"port", "replicas", "command", "args", "resources", "volumes",
+				"readinessProbe", "livenessProbe", "startupProbe", "imagePullPolicy",
 				// Cloud Run shape and schedules (CONTRACT.md section 2).
 				"cloudrun",
 				// Lifetime of the event token minted for each publisher
@@ -993,3 +1014,51 @@ func acceptLegacyTenantKey(raw map[string]any) string {
 	}
 	return "true"
 }
+
+// kubernetesTemplateDefaults is the overlay for a k3s-cloudrun /
+// kubernetes-cloudrun template, expressed against the base defaults (null =
+// delete the base key).
+//
+//   - RWO volume at /data holds go-embedb's SQLite. One replica, and a rollout
+//     that stops the old pod before starting the new one (maxSurge 0): a
+//     ReadWriteOnce claim cannot be mounted by two pods, so the default
+//     surge-first strategy would hang the rollout on the volume.
+//   - STORAGE_TYPE=filesystem: with USE_GOEMBEDB=1 go-embedb is the store and
+//     the S3 wiring is skipped, so the AWS bucket/region/replication env goes.
+//   - LOCAL_DEBUG=true: outside Lambda the SDK serves plain HTTP only with it;
+//     without it the process hangs with no listener.
+//   - NOTIFIER_TICK_INTERVAL: nothing external calls the delivery tick here.
+func kubernetesTemplateDefaults() map[string]any {
+	return map[string]any{
+		"maxMemory": nil,
+		"timeout":   nil,
+		"storage":   nil,
+		"cloudrun":  nil,
+		"cloudExtras": map[string]any{
+			"lambdaRoutingType": nil,
+			"lambdaSchedules":   nil,
+			"awsRoles":          nil,
+			"rollingUpdate":     map[string]any{"maxSurge": 0, "maxUnavailable": 1},
+		},
+		"port":            8080,
+		"replicas":        1,
+		"imagePullPolicy": "IfNotPresent",
+		"volumes": []any{
+			map[string]any{"name": "data", "mountPath": "/data", "storage": "1Gi", "accessModes": []any{"ReadWriteOnce"}},
+		},
+		"env": map[string]any{
+			"STORAGE_BUCKET":         nil,
+			"STORAGE_REGION":         nil,
+			"GOEMBEDB_S3_BUCKET":     nil,
+			"STORAGE_TYPE":           "filesystem",
+			"STORAGE_PATH":           "/data/objects",
+			"GOEMBEDB_SQLITE_DIR":    "/data/goembedb",
+			"LOCAL_DEBUG":            "true",
+			"NOTIFIER_TICK_INTERVAL": "30s",
+		},
+	}
+}
+
+// templateDefaultsKey is SC core's pApi.ComponentTemplateDefaultsKey, spelled
+// out so this plugin still builds against an api release that predates it.
+const templateDefaultsKey = "templateDefaults"
