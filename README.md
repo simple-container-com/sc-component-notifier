@@ -151,8 +151,9 @@ download` *before* any build tag or env var is read. That turns a flag
 defaulted-off into main-red the day it merges.
 
 Because the fork is private, CI needs a read credential. It lives in
-this repo's own SC registry — same as the fleet's `SC_CONFIG` pattern,
-nothing extra in GitHub Actions secrets:
+this repo's own SC registry, and the same key is also held as the
+`GO_EMBEDB_DEPLOY_KEY` repository secret for the workflows that run on a
+pull request:
 
 ```sh
 # one-time bootstrap (operator)
@@ -161,19 +162,25 @@ ssh-keygen -t ed25519 -N '' -f .sc/deploy-keys/go-embedb.pem
 yes Y | sc secrets add .sc/deploy-keys/go-embedb.pem
 sc secrets hide --force
 echo '.sc/deploy-keys/go-embedb.pem' >> .gitignore
+# and, for the workflows that run on a pull request, the same private
+# half as a repository secret
+gh secret set GO_EMBEDB_DEPLOY_KEY < .sc/deploy-keys/go-embedb.pem
 ```
 
-`.github/workflows/pr.yml` + `release.yml` then run `sc secrets reveal
---force`, point `GIT_SSH_COMMAND` at the revealed key, and `go mod
-download` resolves. The Dockerfile mounts the same file as a buildx
+`release.yml` then runs `sc secrets reveal --force`; `pr.yml` and
+`ci.yml` write `GO_EMBEDB_DEPLOY_KEY` to the same path instead, so a
+job triggered by a pull request holds a read credential for this one
+module rather than the registry key that opens everything else. Either
+way `GIT_SSH_COMMAND` points at `.sc/deploy-keys/go-embedb.pem` and `go
+mod download` resolves. The Dockerfile mounts the same file as a buildx
 secret so the module layer gets cached without the key ever landing in
 an image layer.
 
 **Operator gate:** if `.sc/secrets.yaml` + `.sc/deploy-keys/go-embedb.pem`
-are not yet set up in this repo, CI's `service-test` will fail at the
-`sc secrets reveal` step until they are. That is the SAME blocker
-sc-component-observatory and sc-component-backup hit before their
-adoptions landed; the fix is the bootstrap recipe above, not a
+are not yet set up in this repo, or `GO_EMBEDB_DEPLOY_KEY` is not set,
+CI's `service-test` will fail at the `test -s` guard until they are.
+That is the SAME blocker sc-component-observatory and
+sc-component-backup hit before their adoptions landed; the fix is the bootstrap recipe above, not a
 workaround in this PR.
 
 ### Migration + rollback
