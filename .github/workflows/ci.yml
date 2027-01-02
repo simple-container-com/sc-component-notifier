@@ -36,7 +36,7 @@ jobs:
       run:
         working-directory: ${{ matrix.module }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The `service` module replaces github.com/FerretDB/FerretDB with the
       # PRIVATE fork github.com/simple-container-com/go-embedb, so even
@@ -70,7 +70,7 @@ jobs:
           # in a later step. The output is the PUBLIC key and is discarded.
           ssh-keygen -y -P '' -f .sc/deploy-keys/go-embedb.pem >/dev/null
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           # The service modules are fetched fresh on every run. Only public
@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     name: mutation check
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # service's private go-embedb dep needs the deploy key to resolve.
       # Same credential path as the `service` matrix cell above.
@@ -162,7 +162,7 @@ jobs:
           # in a later step. The output is the PUBLIC key and is discarded.
           ssh-keygen -y -P '' -f .sc/deploy-keys/go-embedb.pem >/dev/null
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: service/go.mod
           # Fetched fresh on every run. Only public module graphs are cached.
@@ -203,9 +203,9 @@ jobs:
     runs-on: ubuntu-latest
     name: gofumpt
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26'
 
