@@ -162,19 +162,17 @@ ssh-keygen -t ed25519 -N '' -f .sc/deploy-keys/go-embedb.pem
 yes Y | sc secrets add .sc/deploy-keys/go-embedb.pem
 sc secrets hide --force
 echo '.sc/deploy-keys/go-embedb.pem' >> .gitignore
-# and, for the workflows that run on a pull request, the same private
-# half as a repository secret
+# and, for the workflows, the same private half as a repository secret
 gh secret set GO_EMBEDB_DEPLOY_KEY < .sc/deploy-keys/go-embedb.pem
 ```
 
-`release.yml` then runs `sc secrets reveal --force`; `pr.yml` and
-`ci.yml` write `GO_EMBEDB_DEPLOY_KEY` to the same path instead, so a
-job triggered by a pull request holds a read credential for this one
-module rather than the registry key that opens everything else. Either
-way `GIT_SSH_COMMAND` points at `.sc/deploy-keys/go-embedb.pem` and `go
-mod download` resolves. The Dockerfile mounts the same file as a buildx
-secret so the module layer gets cached without the key ever landing in
-an image layer.
+The workflows do not read the registry. `release.yml`, `pr.yml` and
+`ci.yml` write `GO_EMBEDB_DEPLOY_KEY` to the same path, so a job holds a
+read credential for this one module rather than the registry key that
+opens everything else. Locally and in CI, `GIT_SSH_COMMAND` points at
+`.sc/deploy-keys/go-embedb.pem` and `go mod download` resolves. The
+Dockerfile mounts the same file as a buildx secret so the module layer
+gets cached without the key ever landing in an image layer.
 
 **Operator gate:** if `.sc/secrets.yaml` + `.sc/deploy-keys/go-embedb.pem`
 are not yet set up in this repo, or `GO_EMBEDB_DEPLOY_KEY` is not set,

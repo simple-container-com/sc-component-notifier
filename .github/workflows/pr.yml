@@ -2,7 +2,7 @@ name: PR
 
 # The gate this repo did not have.
 #
-# `release.yml` triggers only on a push to main (or a `v*` tag), so until
+# `release.yml` triggers only on a push to main, so until
 # now NOTHING built the service image or ran its tests before a merge.
 # That is how sc-component-observatory landed a `replace` pointing at a
 # sibling checkout that exists on exactly one operator's laptop: `main`
