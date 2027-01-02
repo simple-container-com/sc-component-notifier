@@ -69,9 +69,13 @@ WORKDIR /src
 #     prints the command line.
 #
 # The mount exists only for the lifetime of the RUN and never becomes
-# a layer. The release + PR workflows supply it with
-# `secret-files: go_embedb_key=.sc/deploy-keys/go-embedb.pem` after
-# `sc secrets reveal --force`; see README.md §Storage.
+# a layer. Every workflow passes it as
+# `secret-files: go_embedb_key=.sc/deploy-keys/go-embedb.pem`, but the
+# plaintext reaches that path by two different routes: `release.yml`
+# runs `sc secrets reveal --force`, while `pr.yml` and `ci.yml` write
+# the file from the GO_EMBEDB_DEPLOY_KEY repository secret, so nothing
+# triggered by a pull request opens the registry at all. See
+# README.md §Storage.
 #
 # GOPRIVATE does three things at once: keeps the module off the public
 # proxy (which cannot read a private repo and answers with a confusing

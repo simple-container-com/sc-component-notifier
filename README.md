@@ -178,7 +178,8 @@ an image layer.
 
 **Operator gate:** if `.sc/secrets.yaml` + `.sc/deploy-keys/go-embedb.pem`
 are not yet set up in this repo, or `GO_EMBEDB_DEPLOY_KEY` is not set,
-CI's `service-test` will fail at the `test -s` guard until they are.
+CI's `service-test` fails in its `Write the go-embedb deploy key` step,
+on the `${GO_EMBEDB_DEPLOY_KEY:?...}` guard, until they are.
 That is the SAME blocker sc-component-observatory and
 sc-component-backup hit before their adoptions landed; the fix is the bootstrap recipe above, not a
 workaround in this PR.
