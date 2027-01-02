@@ -2,11 +2,11 @@ name: Release
 
 # Cuts plugin binaries + the service image for every release.
 #
-# Two triggers:
-#   - push to main → auto-release with CalVer "vYYYY.MM.DD-<short-sha>".
-#   - manually-pushed "v*" tag → named release for pinning / rollback.
+# Trigger: push to main → auto-release with CalVer
+# "vYYYY.MM.DD-<short-sha>". There is no tag trigger: a tag can point at
+# any commit, and the `release` environment accepts `main` only.
 #
-# Both paths produce the same artifact set: three PLUGIN binaries
+# Every run produces the same artifact set: three PLUGIN binaries
 # (linux/amd64, linux/arm64, darwin/arm64), a sha256sums.txt, a GitHub
 # Release, and a Dockerhub push of the service image.
 #
@@ -20,6 +20,12 @@ name: Release
 # approved by the operator with this component's plan (2026-11-23),
 # the same way it was for sc-component-observatory.
 #
+# Dockerhub auth is `DOCKERHUB_TOKEN`, a secret of the `release`
+# environment, which only `main` may deploy to. Keep it there: a copy at
+# repo or org level would be readable from any branch. The environment
+# has to exist with that limit before this workflow runs — GitHub
+# creates a missing one on first use, without any limit.
+#
 # OOM pins (GOMAXPROCS=1, GOMEMLIMIT=6GiB, `go build -p 1`) — kept
 # verbatim from sc-plugin-echo even though sc-component-notifier's plugin
 # imports no large Pulumi SDK today. Four of six existing SC plugin
@@ -30,7 +36,6 @@ name: Release
 on:
   push:
     branches: [main]
-    tags: ['v*']
 
 permissions:
   contents: write
@@ -41,23 +46,16 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.compute.outputs.version }}
-      is_tag:  ${{ steps.compute.outputs.is_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - id: compute
         name: Resolve version string
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "is_tag=true"               >> "$GITHUB_OUTPUT"
-          else
-            ver="v$(date -u +%Y.%m.%d)-$(git rev-parse --short=7 HEAD)"
-            echo "version=${ver}"            >> "$GITHUB_OUTPUT"
-            echo "is_tag=false"              >> "$GITHUB_OUTPUT"
-          fi
+          ver="v$(date -u +%Y.%m.%d)-$(git rev-parse --short=7 HEAD)"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
@@ -70,9 +68,9 @@ jobs:
           - { goos: linux,  goarch: arm64 }
           - { goos: darwin, goarch: arm64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26'
           cache-dependency-path: plugin/go.sum
@@ -97,7 +95,7 @@ jobs:
           tar -czf "../${out}.tar.gz" "../${out}"
           sha256sum "../${out}.tar.gz" >> "../${out}.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
@@ -110,11 +108,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -126,8 +124,7 @@ jobs:
           rm sc-component-notifier-*.sha256
           cat sha256sums.txt
 
-      - name: Tag commit if from main
-        if: needs.version.outputs.is_tag == 'false'
+      - name: Tag commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -145,13 +142,8 @@ jobs:
             --generate-notes \
             dist/*
 
-  # Dockerhub publish. Ported from sc-component-observatory's job,
-  # which is the working reference — including its `if:`, but NOT its
-  # comment: observatory's says "tag push only" and the condition it
-  # sits above fires on main pushes too (`is_tag == 'false'` IS the
-  # main-push branch). The behaviour here is the honest reading of that
-  # condition — every main push republishes the image under a fresh
-  # CalVer pin and moves :latest. That is what we want while the
+  # Dockerhub publish. Every main push republishes the image under a
+  # fresh CalVer pin and moves :latest. That is what we want while the
   # component is pre-v1 and the operator config pins an exact version
   # anyway.
   #
@@ -164,21 +156,22 @@ jobs:
     name: Push Docker image to Dockerhub
     runs-on: ubuntu-latest
     needs: [version, release]
-    if: startsWith(github.ref, 'refs/tags/v') || needs.version.outputs.is_tag == 'false'
+    environment: release
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # Fleet-shared Dockerhub login: pulls simplecontainer:dockerhub-cicd-token
-      # from the api repo's SC secrets registry via the single ORG-LEVEL
-      # SC_CONFIG secret (visibility=all, so this repo inherits it with no
-      # per-repo wiring). One place to rotate. Never add a repo-level
-      # SC_CONFIG — it would SHADOW the org value and go stale.
-      - uses: simple-container-com/actions/install-sc@main
-      - uses: simple-container-com/actions/dockerhub-login@main
-        with:
-          sc-config: ${{ secrets.SC_CONFIG }}
+      - name: Log in to Dockerhub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$DOCKERHUB_TOKEN" || {
+            echo "::error::DOCKERHUB_TOKEN is not set in the release environment"
+            exit 1
+          }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username simplecontainer --password-stdin
 
       # `service/go.mod` requires the PRIVATE go-embedb module, so the
       # builder stage's `go mod download` needs the deploy key mounted
@@ -189,39 +182,47 @@ jobs:
       # the first release after the go-embedb merge built every binary,
       # published the GitHub Release, and then failed on the image.
       #
-      # `dockerhub-login` above already reveals nothing but its own
-      # token, so the reveal has to be explicit here. Same three lines
-      # as pr.yml's image job and ci.yml's service job — the `chmod` is
-      # load-bearing (reveal writes 0644 and ssh refuses a
-      # world-readable key).
-      - name: Reveal the go-embedb deploy key
+      # Same step as pr.yml's image job and ci.yml's service job.
+      - name: Write the go-embedb deploy key
         env:
-          SIMPLE_CONTAINER_CONFIG: ${{ secrets.SC_CONFIG }}
+          GO_EMBEDB_DEPLOY_KEY: ${{ secrets.GO_EMBEDB_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          sc secrets reveal --force
-          test -s .sc/deploy-keys/go-embedb.pem
-          chmod 600 .sc/deploy-keys/go-embedb.pem
+          # Fail here rather than as an opaque `go mod download` auth
+          # error 90 seconds into the image build. Check the variable, not
+          # the file: printf writes a newline even when the secret is empty.
+          test -n "$GO_EMBEDB_DEPLOY_KEY" || {
+            echo "::error::GO_EMBEDB_DEPLOY_KEY is not set"
+            exit 1
+          }
+          mkdir -p .sc/deploy-keys
+          # 0600 from the start: ssh refuses a world-readable private key.
+          umask 077
+          printf '%s\n' "$GO_EMBEDB_DEPLOY_KEY" > .sc/deploy-keys/go-embedb.pem
+          # Parse it too, so a truncated value fails here. The output is the
+          # public key and is discarded.
+          ssh-keygen -y -P '' -f .sc/deploy-keys/go-embedb.pem >/dev/null
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      # `cache-to: mode=max` writes every stage, so a subsequent run
-      # reuses the two slow phases: the SPA's `npm install` and the Go
-      # builder's `go mod download`.
+      # `cache-to: mode=min` writes only the layers of the final image, so
+      # a subsequent run reuses the packages installed there. The builder
+      # stages (`npm install`, `go mod download`) are not cached and run
+      # again.
       #
       # Platform: amd64 ONLY. arm64 under QEMU emulates the whole Node
       # build at ~1/10th native speed, and observatory measured ~25 min
       # for a single multi-arch release. A Lambda deploy picks ONE arch
       # per function, so emitting both buys nothing today.
       - name: Build + push image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: service
           file: service/Dockerfile
           platforms: linux/amd64
           push: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=min
           secret-files: |
             go_embedb_key=.sc/deploy-keys/go-embedb.pem
           build-args: |
