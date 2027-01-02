@@ -205,9 +205,10 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      # `cache-to: mode=max` writes every stage, so a subsequent run
-      # reuses the two slow phases: the SPA's `npm install` and the Go
-      # builder's `go mod download`.
+      # `cache-to: mode=min` writes only the layers of the final image, so
+      # a subsequent run reuses the packages installed there. The builder
+      # stages (`npm install`, `go mod download`) are not cached and run
+      # again.
       #
       # Platform: amd64 ONLY. arm64 under QEMU emulates the whole Node
       # build at ~1/10th native speed, and observatory measured ~25 min
@@ -221,7 +222,7 @@ jobs:
           platforms: linux/amd64
           push: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=min
           secret-files: |
             go_embedb_key=.sc/deploy-keys/go-embedb.pem
           build-args: |

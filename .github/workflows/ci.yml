@@ -73,6 +73,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ matrix.module }}/go.mod
+          # The service modules are fetched fresh on every run. Only public
+          # module graphs are cached.
+          cache: ${{ matrix.module != 'service' }}
           cache-dependency-path: ${{ matrix.module }}/go.sum
 
       - name: go build
@@ -162,7 +165,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: service/go.mod
-          cache-dependency-path: service/go.sum
+          # Fetched fresh on every run. Only public module graphs are cached.
+          cache: false
 
       # Warm the build cache once per module, so the one `go test -run`
       # call per mutation (111 of them today) doesn't each pay for a cold

@@ -73,7 +73,8 @@ jobs:
           # From go.mod rather than a literal, so the toolchain never
           # drifts from what the Dockerfile and the operators build with.
           go-version-file: service/go.mod
-          cache-dependency-path: service/go.sum
+          # Fetched fresh on every run. Only public module graphs are cached.
+          cache: false
 
       # `go test`, not `go build`: `go build ./...` does not compile test
       # packages, so it happily ships a tree whose _test.go files no
@@ -181,7 +182,7 @@ jobs:
           platforms: linux/amd64
           push: false
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=min
           secret-files: |
             go_embedb_key=.sc/deploy-keys/go-embedb.pem
           build-args: |
