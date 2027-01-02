@@ -42,26 +42,33 @@ jobs:
       # PRIVATE fork github.com/simple-container-com/go-embedb, so even
       # `go build` needs a read credential — the replace is resolved while
       # loading the module graph, long before any build tag or env var is
-      # consulted. Decrypted from this repo's SC registry with the single
-      # org-level SC_CONFIG. A PR from a fork gets no secret and fails
-      # loudly on the `test -s` guard below. api/ and plugin/ don't have
-      # the private dep, so the step is conditional.
-      - uses: simple-container-com/actions/install-sc@main
-        if: matrix.module == 'service'
-      - name: Reveal the go-embedb deploy key
+      # consulted. The key comes from the GO_EMBEDB_DEPLOY_KEY repository
+      # secret: a read-only deploy key for that one module and nothing
+      # else. A PR from a fork gets no secret and fails loudly on the
+      # `:?` guard below. api/ and plugin/ don't have the private
+      # dep, so the step is conditional.
+      - name: Write the go-embedb deploy key
         if: matrix.module == 'service'
         working-directory: .
         env:
-          SIMPLE_CONTAINER_CONFIG: ${{ secrets.SC_CONFIG }}
+          GO_EMBEDB_DEPLOY_KEY: ${{ secrets.GO_EMBEDB_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          sc secrets reveal --force
-          test -s .sc/deploy-keys/go-embedb.pem
-          # `sc secrets reveal` writes 0644. ssh refuses a world-readable
-          # private key outright ("bad permissions") and then reports the
-          # fetch as `Permission denied (publickey)`, which reads like the
-          # wrong key rather than the wrong mode.
-          chmod 600 .sc/deploy-keys/go-embedb.pem
+          mkdir -p .sc/deploy-keys
+          # 0600 from the start. ssh refuses a world-readable private key
+          # outright ("bad permissions") and then reports the fetch as
+          # `Permission denied (publickey)`, which reads like the wrong key
+          # rather than the wrong mode.
+          umask 077
+          # An absent secret arrives as an empty string, and `printf` would still
+          # write one newline byte, which `test -s` accepts. Fail here instead.
+          : "${GO_EMBEDB_DEPLOY_KEY:?not set — add the GO_EMBEDB_DEPLOY_KEY repository secret}"
+          printf '%s\n' "$GO_EMBEDB_DEPLOY_KEY" > .sc/deploy-keys/go-embedb.pem
+          # `test -s` proves only that the file is non-empty. Deriving the
+          # public half parses the key, so a truncated or wrongly-pasted
+          # value fails here instead of as `Permission denied (publickey)`
+          # in a later step. The output is the PUBLIC key and is discarded.
+          ssh-keygen -y -P '' -f .sc/deploy-keys/go-embedb.pem >/dev/null
 
       - uses: actions/setup-go@v5
         with:
@@ -129,17 +136,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # service's private go-embedb dep needs the reveal to resolve.
+      # service's private go-embedb dep needs the deploy key to resolve.
       # Same credential path as the `service` matrix cell above.
-      - uses: simple-container-com/actions/install-sc@main
-      - name: Reveal the go-embedb deploy key
+      - name: Write the go-embedb deploy key
         env:
-          SIMPLE_CONTAINER_CONFIG: ${{ secrets.SC_CONFIG }}
+          GO_EMBEDB_DEPLOY_KEY: ${{ secrets.GO_EMBEDB_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          sc secrets reveal --force
-          test -s .sc/deploy-keys/go-embedb.pem
-          chmod 600 .sc/deploy-keys/go-embedb.pem
+          mkdir -p .sc/deploy-keys
+          # 0600 from the start. ssh refuses a world-readable private key
+          # outright ("bad permissions") and then reports the fetch as
+          # `Permission denied (publickey)`, which reads like the wrong key
+          # rather than the wrong mode.
+          umask 077
+          # An absent secret arrives as an empty string, and `printf` would still
+          # write one newline byte, which `test -s` accepts. Fail here instead.
+          : "${GO_EMBEDB_DEPLOY_KEY:?not set — add the GO_EMBEDB_DEPLOY_KEY repository secret}"
+          printf '%s\n' "$GO_EMBEDB_DEPLOY_KEY" > .sc/deploy-keys/go-embedb.pem
+          # `test -s` proves only that the file is non-empty. Deriving the
+          # public half parses the key, so a truncated or wrongly-pasted
+          # value fails here instead of as `Permission denied (publickey)`
+          # in a later step. The output is the PUBLIC key and is discarded.
+          ssh-keygen -y -P '' -f .sc/deploy-keys/go-embedb.pem >/dev/null
 
       - uses: actions/setup-go@v5
         with:
